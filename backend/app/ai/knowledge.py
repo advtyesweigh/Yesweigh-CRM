@@ -170,12 +170,92 @@ BUILTIN_KNOWLEDGE: list[dict[str, str]] = [
         "kind": "fact",
         "key": "custom_audience_from_leads",
         "value": (
-            "Custom Audience create/new from CRM Leads (Audience page /assets) uses create_audience "
+            "Custom Audience create/new from CRM Leads (Campaigns → Audience tab) uses create_audience "
             "with source=leads and filters.state — NEVER start_dealer_finder or Google Places statewide "
             "dealer scan. Phrases: create audience … from leads, not from dealer, state = X|Y. "
             "Tamil Nadu / Puducherry in the audience command is a CRM Leads filter, not Dealer Finder."
         ),
         "notes": "Prevents TN/PY audience loop into Dealer Finder confirm",
+        "source": "manual",
+    },
+    {
+        "kind": "fact",
+        "key": "run_campaign_media_audience",
+        "value": (
+            "Paced WhatsApp media campaign short command (typos OK): "
+            "'run a campaign audinece/audience N, media/UID M from Visakh/vishak/vizag number, "
+            "per day messge/message limit in 24 hours 200 number' → "
+            "send_whatsapp_media_batch with audience_uid=N, uid=M, from_agent_name=Visakh, "
+            "total_hours=24, max_recipients=200. Show FROM|TO|MEDIA|WINDOW confirm first; "
+            "after user says confirm/yes, call with confirm_send=true. "
+            "NEVER query_business_data / Madhya Pradesh / CRM dealer dump for 'run a campaign' — "
+            "the letters mp inside 'campaign' are not state MP."
+        ),
+        "notes": "Standing rule — media+audience+agent paced send; typo-tolerant",
+        "source": "manual",
+    },
+    {
+        "kind": "fact",
+        "key": "media_campaign_confirm_beats_places",
+        "value": (
+            "When the latest assistant message is a WhatsApp MEDIA campaign plan "
+            "(FROM|TO Audience|MEDIA UID|WINDOW) and the user says confirm/yes/go ahead, "
+            "ALWAYS start that media campaign via send_whatsapp_media_batch confirm_send=true. "
+            "NEVER re-open sticky Dealer Finder / Google Places, and NEVER reply "
+            "'Dealer Finder Completed' for a bare confirm after a media plan."
+        ),
+        "notes": "Bare confirm binds to newest media plan, not older Places prompts",
+        "source": "manual",
+    },
+    {
+        "kind": "fact",
+        "key": "dealer_finder_reject_clears_places",
+        "value": (
+            "Phrases like not madhyapradesh, not MP, no, cancel, stop, never mind after a "
+            "Dealer Finder / Places confirm clear that sticky Places job — do not start a "
+            "statewide scan and do not keep asking Madhya Pradesh / Kerala Places. "
+            "Ask for the intended media campaign or audience instead."
+        ),
+        "notes": "Reject/cancel clears sticky Places confirm loop",
+        "source": "manual",
+    },
+    {
+        "kind": "fact",
+        "key": "audience_uid_not_places",
+        "value": (
+            "'audience 11', 'audinece 11', or '11 = kerala dealers' means Custom Audience "
+            "uid 11 (e.g. Dealer Kerala) for WhatsApp campaigns — preview_audience / list_audiences. "
+            "It is NOT a Google Places / Dealer Finder Kerala statewide scan."
+        ),
+        "notes": "Audience id clarify must never route to Places",
+        "source": "manual",
+    },
+    {
+        "kind": "alias",
+        "key": "vishak",
+        "value": "Visakh (Evolution WhatsApp FROM instance)",
+        "notes": "Common spelling of Visakh agent line",
+        "source": "manual",
+    },
+    {
+        "kind": "alias",
+        "key": "vizag",
+        "value": "Visakh (Evolution WhatsApp FROM instance)",
+        "notes": "City nickname for Visakh agent line",
+        "source": "manual",
+    },
+    {
+        "kind": "alias",
+        "key": "audinece",
+        "value": "audience (Custom Audience 2-digit uid 11–99)",
+        "notes": "Common typo for audience in campaign commands",
+        "source": "manual",
+    },
+    {
+        "kind": "alias",
+        "key": "messge",
+        "value": "message (campaign per-day send limit phrasing)",
+        "notes": "Common typo in paced campaign commands",
         "source": "manual",
     },
     {

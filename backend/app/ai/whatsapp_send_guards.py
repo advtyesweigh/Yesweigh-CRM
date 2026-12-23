@@ -694,6 +694,88 @@ def filter_recipients_excluding_prior_campaign_media(
     return allowed, excluded
 
 
+NOT_REGISTERED_REASON = "not_registered_whatsapp"
+_UNREGISTERED_CACHE: dict[str, Any] = {"at": 0.0, "keys": set()}
+_UNREGISTERED_CACHE_TTL_S = 30.0
+
+
+def is_not_registered_error(error: str | None) -> bool:
+    """True for Evolution's 'number … is not registered on WhatsApp' send failure."""
+    low = (error or "").lower()
+    return "not registered on whatsapp" in low or "is not registered" in low
+
+
+def unregistered_keys_from_runs(runs: list[str]) -> set[str]:
+    """Phones whose latest definitive campaign outcome is 'not registered on WhatsApp'.
+
+    ``runs`` must be oldest → newest. A later successful send clears an earlier failure.
+    """
+    import json
+
+    latest: dict[str, str] = {}
+    for raw in runs:
+        try:
+            recipients = json.loads(raw or "[]")
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(recipients, list):
+            continue
+        for rec in recipients:
+            if not isinstance(rec, dict):
+                continue
+            status = str(rec.get("status") or "").strip().lower()
+            pk = phone_key(str(rec.get("to_phone") or ""))
+            if not pk or len(pk) < 8:
+                continue
+            if status in {"sent", "delivered", "read"}:
+                latest[pk] = "sent"
+            elif status == "failed" and is_not_registered_error(str(rec.get("error") or "")):
+                latest[pk] = "unregistered"
+    return {k for k, v in latest.items() if v == "unregistered"}
+
+
+async def load_unregistered_whatsapp_phone_keys(db: AsyncSession) -> set[str]:
+    """Phone keys that a previous campaign found were not on WhatsApp."""
+    import time
+
+    now = time.monotonic()
+    if now - float(_UNREGISTERED_CACHE["at"]) < _UNREGISTERED_CACHE_TTL_S:
+        return set(_UNREGISTERED_CACHE["keys"])
+    rows = (
+        await db.execute(select(CampaignRun.recipients_json).order_by(CampaignRun.id.asc()))
+    ).scalars().all()
+    keys = unregistered_keys_from_runs([r or "[]" for r in rows])
+    _UNREGISTERED_CACHE["at"] = now
+    _UNREGISTERED_CACHE["keys"] = set(keys)
+    return keys
+
+
+def filter_recipients_excluding_unregistered(
+    recipients: list[dict[str, str]],
+    *,
+    unregistered_phone_keys: set[str],
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Drop recipients whose number was previously found not on WhatsApp."""
+    if not unregistered_phone_keys:
+        return recipients, []
+    allowed: list[dict[str, str]] = []
+    excluded: list[dict[str, str]] = []
+    for rec in recipients:
+        phone = str(rec.get("to_phone") or "")
+        pk = phone_key(phone)
+        if pk and pk in unregistered_phone_keys:
+            excluded.append(
+                {
+                    "to_phone": phone,
+                    "customer_name": rec.get("customer_name") or "",
+                    "reason": NOT_REGISTERED_REASON,
+                }
+            )
+            continue
+        allowed.append(rec)
+    return allowed, excluded
+
+
 async def load_spam_phone_keys(db: AsyncSession) -> set[str]:
     """Normalized 10-digit keys for any WhatsApp conversation marked spam (any instance)."""
     keys: set[str] = set()
@@ -786,6 +868,10 @@ async def filter_recipients_for_campaign_media_send(
         allowed, spam_phone_keys=spam_keys
     )
     excluded.extend(spam_excluded)
+    allowed, unregistered_excluded = filter_recipients_excluding_unregistered(
+        allowed, unregistered_phone_keys=await load_unregistered_whatsapp_phone_keys(db)
+    )
+    excluded.extend(unregistered_excluded)
     prior = await load_phones_with_prior_campaign_media(
         db,
         campaign_media_id=campaign_media_id,

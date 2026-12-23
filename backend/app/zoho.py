@@ -418,6 +418,10 @@ async def sync_now(
     full_customers: bool = False,
     date_from: str | None = None,
     date_to: str | None = None,
+    include_line_items: bool = Query(
+        False,
+        description="Also pull invoice line items for Top SKUs (slower; detail GET per invoice)",
+    ),
 ):
     _require_admin(user)
     integ = await zs.ensure_integration(db)
@@ -430,6 +434,7 @@ async def sync_now(
             full_customers=full_customers,
             date_from=date_from,
             date_to=date_to,
+            include_line_items=include_line_items,
         )
         integ.last_sync_at = datetime.now(timezone.utc)
         integ.last_sync_status = "ok"
@@ -541,6 +546,10 @@ async def sync_sales(
     user: CurrentUser,
     date_from: str = "2025-04-01",
     date_to: str | None = None,
+    include_line_items: bool = Query(
+        False,
+        description="Also pull invoice line items for Top SKUs (slower; detail GET per invoice)",
+    ),
 ):
     """Historical invoices + credit notes import (no sales orders)."""
     _require_admin(user)
@@ -553,6 +562,7 @@ async def sync_sales(
             integ,
             date_from=date_from,
             date_to=date_to,
+            include_line_items=include_line_items,
         )
         integ.last_sync_at = datetime.now(timezone.utc)
         integ.last_sync_status = "ok"

@@ -491,7 +491,38 @@ def _campaign_out(row: Campaign, creator_name: str = "") -> CampaignOut:
     )
 
 
-def _run_out(row: CampaignRun, media_row: CampaignMedia | None = None) -> CampaignRunOut:
+def _instance_label(inst: WhatsAppInstance | None, fallback: str = "") -> str:
+    """WhatsApp instance display name for a campaign run (falls back to stored agent name)."""
+    if inst is not None:
+        name = (inst.display_name or inst.employee_name or "").strip()
+        if name:
+            return name
+    return (fallback or "").strip()
+
+
+async def _instances_by_public_id(db: AsyncSession, public_ids: set[str]) -> dict[str, WhatsAppInstance]:
+    ids = {p for p in public_ids if p}
+    if not ids:
+        return {}
+    rows = (
+        await db.execute(select(WhatsAppInstance).where(WhatsAppInstance.public_id.in_(ids)))
+    ).scalars().all()
+    return {str(i.public_id): i for i in rows}
+
+
+async def _run_out_with_instance(
+    db: AsyncSession, row: CampaignRun, media_row: CampaignMedia | None = None
+) -> CampaignRunOut:
+    pid = (getattr(row, "from_instance_public_id", None) or "").strip()
+    inst_map = await _instances_by_public_id(db, {pid} if pid else set())
+    return _run_out(row, media_row, inst_map.get(pid))
+
+
+def _run_out(
+    row: CampaignRun,
+    media_row: CampaignMedia | None = None,
+    inst: WhatsAppInstance | None = None,
+) -> CampaignRunOut:
     from app.campaign_reports import format_media_display_name
 
     occurred = row.occurred_at
@@ -527,6 +558,7 @@ def _run_out(row: CampaignRun, media_row: CampaignMedia | None = None) -> Campai
         batch_id=row.batch_id or "",
         tool_name=row.tool_name or "",
         agent_name=row.agent_name or "",
+        instance_name=_instance_label(inst, row.agent_name or ""),
         media_name=media_name,
         media_id=row.media_id,
         audience_name=row.audience_name or "",
@@ -594,6 +626,7 @@ class MediaUsageCampaignOut(BaseModel):
     skipped_count: int = 0
     from_agent: str = ""
     from_number: str = ""
+    from_phone: str = ""
     from_instance_public_id: str = ""
 
 
@@ -643,6 +676,7 @@ class CampaignRunOut(BaseModel):
     batch_id: str = ""
     tool_name: str = ""
     agent_name: str = ""
+    instance_name: str = ""
     media_name: str = ""
     media_id: int | None = None
     audience_name: str = ""
@@ -679,6 +713,7 @@ class CampaignSendInstanceOut(BaseModel):
     connected_phone: str = ""
     connection_status: str = ""
     label: str = ""
+    audience_names: list[str] = []
 
 
 class CampaignIn(BaseModel):
@@ -918,14 +953,25 @@ def _audience_uid_from_meta(meta: dict) -> int | None:
     return None
 
 
-def _format_from_number(inst: WhatsAppInstance | None, fallback_agent: str = "") -> str:
+def _from_contact(
+    inst: WhatsAppInstance | None, fallback_agent: str = ""
+) -> tuple[str, str, str]:
+    """Return (display "Name · phone", agent name, WhatsApp phone)."""
+    fallback = (fallback_agent or "").strip()
     if not inst:
-        return (fallback_agent or "").strip()
+        return fallback, fallback, ""
     phone = (inst.connected_phone_number or inst.expected_phone_number or "").strip()
-    label = (inst.employee_name or inst.display_name or fallback_agent or "").strip()
+    label = (inst.display_name or inst.employee_name or fallback or "").strip()
     if phone and label:
-        return f"{label} · {phone}"
-    return phone or label or (fallback_agent or "").strip()
+        display = f"{label} · {phone}"
+    else:
+        display = phone or label or fallback
+    return display, label or fallback, phone
+
+
+def _format_from_number(inst: WhatsAppInstance | None, fallback_agent: str = "") -> str:
+    display, _, _ = _from_contact(inst, fallback_agent)
+    return display
 
 
 def _usage_details(row: CampaignRun) -> str:
@@ -981,6 +1027,9 @@ async def media_usage(media_id: int, db: Db, user: CurrentUser):
         uid_val = getattr(r, "uid", None)
         campaign_number = int(uid_val) if uid_val is not None else None
         from_pid = (r.from_instance_public_id or "").strip()
+        from_display, from_name, from_phone = _from_contact(
+            inst_map.get(from_pid), r.agent_name or ""
+        )
         campaigns.append(
             MediaUsageCampaignOut(
                 run_id=r.id,
@@ -997,8 +1046,9 @@ async def media_usage(media_id: int, db: Db, user: CurrentUser):
                 total_sent=sent,
                 failed_count=int(r.failed_count or 0),
                 skipped_count=int(r.skipped_count or 0),
-                from_agent=(r.agent_name or "").strip(),
-                from_number=_format_from_number(inst_map.get(from_pid), r.agent_name or ""),
+                from_agent=from_name or (r.agent_name or "").strip(),
+                from_number=from_display,
+                from_phone=from_phone,
                 from_instance_public_id=from_pid,
             )
         )
@@ -1237,18 +1287,22 @@ async def delete_media(media_id: int, db: Db, user: CurrentUser):
     await db.commit()
 
 
-async def _authorized_send_instances(db: AsyncSession, user: User) -> list[WhatsAppInstance]:
-    """Evolution instances the user may send from (admin = all YesWeigh)."""
+async def _authorized_wa_instances(
+    db: AsyncSession, user: User, *, exclude_meta_cloud: bool
+) -> list[WhatsAppInstance]:
+    """YesWeigh WhatsApp instances the user may see/send from (admin = all)."""
     from app.ai.tools import ORG, authorized_instance_ids
 
     allowed = await authorized_instance_ids(db, user)
+    clauses = [
+        WhatsAppInstance.organization_id == ORG,
+        WhatsAppInstance.deleted_at.is_(None),
+    ]
+    if exclude_meta_cloud:
+        clauses.append(WhatsAppInstance.provider != "meta_cloud")
     q = (
         select(WhatsAppInstance)
-        .where(
-            WhatsAppInstance.organization_id == ORG,
-            WhatsAppInstance.deleted_at.is_(None),
-            WhatsAppInstance.provider != "meta_cloud",
-        )
+        .where(*clauses)
         .order_by(WhatsAppInstance.employee_name, WhatsAppInstance.display_name)
     )
     if allowed is not None:
@@ -1258,8 +1312,15 @@ async def _authorized_send_instances(db: AsyncSession, user: User) -> list[Whats
     return list((await db.execute(q)).scalars().all())
 
 
-def _send_instance_out(inst: WhatsAppInstance) -> CampaignSendInstanceOut:
-    name = (inst.employee_name or inst.display_name or "agent").strip()
+async def _authorized_send_instances(db: AsyncSession, user: User) -> list[WhatsAppInstance]:
+    """Evolution instances the user may send from (admin = all YesWeigh)."""
+    return await _authorized_wa_instances(db, user, exclude_meta_cloud=True)
+
+
+def _send_instance_out(
+    inst: WhatsAppInstance, *, audience_names: list[str] | None = None
+) -> CampaignSendInstanceOut:
+    name = (inst.display_name or inst.employee_name or "agent").strip()
     phone = (inst.connected_phone_number or inst.expected_phone_number or "").strip()
     label = name
     if phone:
@@ -1272,14 +1333,44 @@ def _send_instance_out(inst: WhatsAppInstance) -> CampaignSendInstanceOut:
         connected_phone=phone,
         connection_status=inst.connection_status or "Disconnected",
         label=label,
+        audience_names=list(audience_names or []),
     )
 
 
 @router.get("/send-instances", response_model=list[CampaignSendInstanceOut])
 async def list_campaign_send_instances(db: Db, user: CurrentUser):
     """Connected Evolution lines available for Resume-on-new-instance (Campaigns ACL)."""
+    from app.audiences import _phone_last10, audience_names_for_phones
+
     rows = await _authorized_send_instances(db, user)
-    return [_send_instance_out(r) for r in rows]
+    phones = [
+        (r.connected_phone_number or r.expected_phone_number or "").strip() for r in rows
+    ]
+    by_key = await audience_names_for_phones(db, phones)
+    out: list[CampaignSendInstanceOut] = []
+    for r in rows:
+        phone = (r.connected_phone_number or r.expected_phone_number or "").strip()
+        key = _phone_last10(phone)
+        out.append(_send_instance_out(r, audience_names=by_key.get(key, [])))
+    return out
+
+
+@router.get("/instances", response_model=list[CampaignSendInstanceOut])
+async def list_campaign_whatsapp_instances(db: Db, user: CurrentUser):
+    """All YesWeigh WhatsApp instances for Campaigns → Instance (includes Meta Cloud Care)."""
+    from app.audiences import _phone_last10, audience_names_for_phones
+
+    rows = await _authorized_wa_instances(db, user, exclude_meta_cloud=False)
+    phones = [
+        (r.connected_phone_number or r.expected_phone_number or "").strip() for r in rows
+    ]
+    by_key = await audience_names_for_phones(db, phones)
+    out: list[CampaignSendInstanceOut] = []
+    for r in rows:
+        phone = (r.connected_phone_number or r.expected_phone_number or "").strip()
+        key = _phone_last10(phone)
+        out.append(_send_instance_out(r, audience_names=by_key.get(key, [])))
+    return out
 
 
 @router.post("/runs/{run_id}/pause", response_model=CampaignRunOut)
@@ -1300,7 +1391,7 @@ async def pause_campaign_run(run_id: int, db: Db, user: CurrentUser):
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     media_row = await db.get(CampaignMedia, run.media_id) if run.media_id else None
-    return _run_out(run, media_row)
+    return await _run_out_with_instance(db, run, media_row)
 
 
 @router.post("/runs/{run_id}/unpause", response_model=CampaignRunOut)
@@ -1322,7 +1413,7 @@ async def unpause_campaign_run(run_id: int, db: Db, user: CurrentUser):
         raise HTTPException(409, str(exc)) from exc
     wake_paced_worker()
     media_row = await db.get(CampaignMedia, run.media_id) if run.media_id else None
-    return _run_out(run, media_row)
+    return await _run_out_with_instance(db, run, media_row)
 
 
 @router.post("/runs/{run_id}/restart", response_model=CampaignRunOut)
@@ -1344,7 +1435,7 @@ async def restart_campaign_run(run_id: int, db: Db, user: CurrentUser):
         raise HTTPException(409, str(exc)) from exc
     wake_paced_worker()
     media_row = await db.get(CampaignMedia, run.media_id) if run.media_id else None
-    return _run_out(run, media_row)
+    return await _run_out_with_instance(db, run, media_row)
 
 
 @router.post("/runs/{run_id}/resume", response_model=CampaignRunOut)
@@ -1379,7 +1470,7 @@ async def resume_campaign_run_on_instance(run_id: int, body: CampaignResumeIn, d
         raise HTTPException(409, str(exc)) from exc
     wake_paced_worker()
     media_row = await db.get(CampaignMedia, run.media_id) if run.media_id else None
-    return _run_out(run, media_row)
+    return await _run_out_with_instance(db, run, media_row)
 
 
 @router.get("/runs", response_model=list[CampaignRunOut])
@@ -1427,7 +1518,17 @@ async def list_campaign_runs(db: Db, user: CurrentUser):
             await db.execute(select(CampaignMedia).where(CampaignMedia.id.in_(media_ids)))
         ).scalars().all()
         media_map = {int(m.id): m for m in media_rows}
-    return [_run_out(r, media_map.get(int(r.media_id)) if r.media_id is not None else None) for r in rows]
+    inst_map = await _instances_by_public_id(
+        db, {(getattr(r, "from_instance_public_id", None) or "").strip() for r in rows}
+    )
+    return [
+        _run_out(
+            r,
+            media_map.get(int(r.media_id)) if r.media_id is not None else None,
+            inst_map.get((getattr(r, "from_instance_public_id", None) or "").strip()),
+        )
+        for r in rows
+    ]
 
 
 @router.get("", response_model=list[CampaignOut])

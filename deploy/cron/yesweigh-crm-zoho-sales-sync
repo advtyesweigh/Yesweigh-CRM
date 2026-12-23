@@ -1,0 +1,8 @@
+# YesWeigh CRM — Zoho sales + invoice line items (Dashboard / Analytics Top SKUs)
+# Mon–Fri every hour at :30, Asia/Kolkata → 09:30 … 17:30 IST inclusive.
+# Skip Sat/Sun. No holiday calendar. Does not touch WhatsApp / Free443.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CRON_TZ=Asia/Kolkata
+
+30 9-17 * * 1-5 root /opt/yesweigh-crm/scripts/run_zoho_sales_sync_cron.sh

@@ -483,13 +483,16 @@ async def refresh_run_recipients_from_audience(db, run: CampaignRun) -> tuple[li
         if k:
             existing_keys.add(k)
 
+    from app.ai.whatsapp_send_guards import load_unregistered_whatsapp_phone_keys
+
+    unregistered = await load_unregistered_whatsapp_phone_keys(db)
     added = 0
     for m in members:
         phone = (m.phone or "").strip()
         if not phone:
             continue
         pk = phone_key(phone)
-        if not pk or pk in existing_keys:
+        if not pk or pk in existing_keys or pk in unregistered:
             continue
         existing_keys.add(pk)
         recipients.append(
@@ -537,8 +540,15 @@ async def create_paced_campaign_run(
     confirm_summary: str = "",
 ) -> CampaignRun:
     """Persist a running Campaign Report row + recipient queue for the background worker."""
+    from app.ai.whatsapp_send_guards import (
+        filter_recipients_excluding_unregistered,
+        load_unregistered_whatsapp_phone_keys,
+    )
     from app.campaign_reports import allocate_campaign_run_uid, format_media_display_name
 
+    recipients, _unregistered = filter_recipients_excluding_unregistered(
+        recipients, unregistered_phone_keys=await load_unregistered_whatsapp_phone_keys(db)
+    )
     media_row = await db.get(CampaignMedia, media_id)
     media_name = format_media_display_name(
         media_row, fallback=media_title or (str(media_uid) if media_uid else "")
@@ -953,11 +963,19 @@ async def _process_one_run(run_id: int) -> bool:
             return await _interruptible_sleep(db, run_id, gap_s)
 
         if phone:
-            from app.ai.whatsapp_send_guards import phone_marked_spam
+            from app.ai.whatsapp_send_guards import (
+                load_unregistered_whatsapp_phone_keys,
+                phone_key as _phone_key,
+                phone_marked_spam,
+            )
 
             if await phone_marked_spam(db, phone):
                 return await _mark_recipient_skipped(
                     "Excluded: phone marked spam (WhatsApp conversation)"
+                )
+            if _phone_key(phone) in await load_unregistered_whatsapp_phone_keys(db):
+                return await _mark_recipient_skipped(
+                    "Excluded: number not registered on WhatsApp in a previous campaign"
                 )
 
         if run.media_id is not None and phone:

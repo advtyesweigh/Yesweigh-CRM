@@ -41,6 +41,8 @@ type Account = {
   id: string;
   pk?: number;
   display_name: string;
+  employee_code?: string;
+  employee_name?: string;
   connection_status: string;
   connected_phone_number?: string;
   unread_count?: number;
@@ -103,6 +105,8 @@ type Conv = {
   customer_type?: string;
   dealer_id?: number | null;
   dealer?: DealerBrief | null;
+  /** Custom audiences whose phones filter / members include this contact (last-10). */
+  audience_names?: string[];
   /** CRM match from linked dealer or phone → dealers / leads table */
   crm_contact_kind?: "dealer" | "lead" | null;
   onboarding_step?: string;
@@ -165,8 +169,20 @@ function sortAccountsCareLast(items: Account[]): Account[] {
     const ca = isCareAccount(a) ? 1 : 0;
     const cb = isCareAccount(b) ? 1 : 0;
     if (ca !== cb) return ca - cb;
-    return (a.display_name || "").localeCompare(b.display_name || "", undefined, { sensitivity: "base" });
+    return (a.display_name || "").localeCompare(b.display_name || "", undefined, { numeric: true, sensitivity: "base" });
   });
+}
+
+function accountOwnerKey(a: Account): string {
+  const code = (a.employee_code || "").trim();
+  if (code) return `code:${code}`;
+  return `inst:${a.id}`;
+}
+
+function shortPhone(phone?: string): string {
+  const digits = (phone || "").replace(/\D/g, "");
+  if (!digits) return "No number";
+  return digits.length > 10 ? digits.slice(-10) : digits;
 }
 
 function careWindowExpired(c: Conv): boolean {
@@ -2204,6 +2220,9 @@ export default function WhatsApp() {
               const on = accountConnected(a.connection_status);
               const unrepliedN = a.unreplied_count ?? 0;
               const isCare = isCareAccount(a);
+              const ownerKey = accountOwnerKey(a);
+              const siblingLines = accounts.filter((o) => accountOwnerKey(o) === ownerKey);
+              const multiLine = siblingLines.length > 1;
               return (
                 <button
                   key={a.id}
@@ -2213,7 +2232,13 @@ export default function WhatsApp() {
                   className={`wa-acc-chip ${accountId === a.id ? "on" : ""}`}
                   title={[
                     a.display_name,
+                    multiLine ? shortPhone(a.connected_phone_number) : null,
                     a.connection_status,
+                    multiLine
+                      ? `All numbers: ${siblingLines
+                          .map((o) => `${o.display_name} ${shortPhone(o.connected_phone_number)} (${o.connection_status})`)
+                          .join(", ")}`
+                      : null,
                     isCare ? "Cloud API" : null,
                     unrepliedN ? `${unrepliedN} needing reply` : null,
                     a.reply_count_7d && (a.reply_count_7d ?? 0) > 0
@@ -2238,6 +2263,11 @@ export default function WhatsApp() {
                 >
                   <span className={`wa-acc-dot ${on ? "on" : "off"}`} aria-hidden />
                   <span className="wa-acc-name">{a.display_name}</span>
+                  {multiLine ? (
+                    <span style={{ fontSize: 11, fontWeight: 500, color: "#64748b", whiteSpace: "nowrap" }}>
+                      {shortPhone(a.connected_phone_number)} · {a.connection_status}
+                    </span>
+                  ) : null}
                   {unrepliedN > 0 ? (
                     <span className="wa-acc-unreplied" aria-label={`${unrepliedN} needing reply`}>
                       {unrepliedN}

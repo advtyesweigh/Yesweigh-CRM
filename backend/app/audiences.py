@@ -371,6 +371,17 @@ def _apply_phone_filter(q: Any, *, col_phone: Any, filters: dict[str, str]) -> A
     return q.where(or_(*clauses))
 
 
+async def _exclude_unregistered_whatsapp(db: AsyncSession, q: Any, *, col_phone: Any) -> Any:
+    """Hide numbers a previous campaign found were not on WhatsApp."""
+    from app.ai.whatsapp_send_guards import load_unregistered_whatsapp_phone_keys
+
+    keys = await load_unregistered_whatsapp_phone_keys(db)
+    if not keys:
+        return q
+    digits = func.regexp_replace(func.coalesce(col_phone, ""), r"\D", "", "g")
+    return q.where(func.right(digits, 10).notin_(sorted(keys)))
+
+
 async def count_audience_members(db: AsyncSession, row: CustomAudience) -> int:
     filters = normalize_filters(row.filters_json)
     source = (row.source or "dealers").strip().lower()
@@ -383,6 +394,7 @@ async def count_audience_members(db: AsyncSession, row: CustomAudience) -> int:
                 q, col_state=Lead.state, col_city=Lead.city, col_district=Lead.district, filters=filters
             )
             q = _apply_phone_filter(q, col_phone=Lead.phone, filters=filters)
+            q = await _exclude_unregistered_whatsapp(db, q, col_phone=Lead.phone)
             rows = (await db.execute(q)).scalars().all()
         else:
             visible = dealer_not_excluded_clause(Dealer.name, Dealer.company, Dealer.zoho_contact_id)
@@ -391,17 +403,20 @@ async def count_audience_members(db: AsyncSession, row: CustomAudience) -> int:
                 q, col_state=Dealer.state, col_city=Dealer.city, col_district=None, filters=filters
             )
             q = _apply_phone_filter(q, col_phone=Dealer.phone, filters=filters)
+            q = await _exclude_unregistered_whatsapp(db, q, col_phone=Dealer.phone)
             rows = (await db.execute(q)).scalars().all()
         return len({k for k in (_phone_last10(p) for p in rows) if k})
 
     if source == "leads":
         q = select(func.count()).select_from(Lead)
         q = _apply_geo_filters(q, col_state=Lead.state, col_city=Lead.city, col_district=Lead.district, filters=filters)
+        q = await _exclude_unregistered_whatsapp(db, q, col_phone=Lead.phone)
         return int((await db.execute(q)).scalar() or 0)
 
     visible = dealer_not_excluded_clause(Dealer.name, Dealer.company, Dealer.zoho_contact_id)
     q = select(func.count()).select_from(Dealer).where(visible)
     q = _apply_geo_filters(q, col_state=Dealer.state, col_city=Dealer.city, col_district=None, filters=filters)
+    q = await _exclude_unregistered_whatsapp(db, q, col_phone=Dealer.phone)
     return int((await db.execute(q)).scalar() or 0)
 
 
@@ -430,6 +445,7 @@ async def resolve_audience_members(
             base, col_state=Lead.state, col_city=Lead.city, col_district=Lead.district, filters=filters
         )
         base = _apply_phone_filter(base, col_phone=Lead.phone, filters=filters)
+        base = await _exclude_unregistered_whatsapp(db, base, col_phone=Lead.phone)
         if with_phone_only:
             base = base.where(Lead.phone != "", Lead.phone.is_not(None))
         if phone_list:
@@ -492,6 +508,7 @@ async def resolve_audience_members(
         base, col_state=Dealer.state, col_city=Dealer.city, col_district=None, filters=filters
     )
     base = _apply_phone_filter(base, col_phone=Dealer.phone, filters=filters)
+    base = await _exclude_unregistered_whatsapp(db, base, col_phone=Dealer.phone)
     if with_phone_only:
         base = base.where(Dealer.phone != "", Dealer.phone.is_not(None))
     if phone_list:
@@ -586,6 +603,92 @@ async def find_audience_by_uid(db: AsyncSession, uid: int) -> CustomAudience | N
     return (
         await db.execute(select(CustomAudience).where(CustomAudience.uid == n))
     ).scalar_one_or_none()
+
+
+async def audience_names_for_phones(
+    db: AsyncSession, phones: list[str] | set[str] | tuple[str, ...]
+) -> dict[str, list[str]]:
+    """Map last-10 phone key → sorted audience names that include that number.
+
+    A phone matches an audience when:
+    - it appears in the audience ``phones`` filter (last-10), or
+    - a Dealer/Lead with that phone matches the audience filters (live member).
+    """
+    keys = sorted({k for k in (_phone_last10(p) for p in phones) if k})
+    if not keys:
+        return {}
+    out: dict[str, list[str]] = {k: [] for k in keys}
+    key_set = set(keys)
+
+    audiences = list(
+        (
+            await db.execute(
+                select(CustomAudience).order_by(
+                    CustomAudience.uid.asc().nulls_last(), CustomAudience.name.asc()
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not audiences:
+        return out
+
+    for aud in audiences:
+        name = (aud.name or "").strip()
+        if not name:
+            continue
+        filters = normalize_filters(aud.filters_json)
+        matched: set[str] = set()
+
+        listed = {_phone_last10(p) for p in normalize_phone_list(filters.get("phones"))}
+        matched |= listed & key_set
+
+        # Phones-filter audiences: listing is enough (OR semantics). Geo-only audiences:
+        # resolve live Dealer/Lead members by last-10.
+        remaining = key_set - matched
+        if remaining and not listed:
+            source = (aud.source or "dealers").strip().lower()
+            if source == "leads":
+                q = select(Lead.phone)
+                q = _apply_geo_filters(
+                    q,
+                    col_state=Lead.state,
+                    col_city=Lead.city,
+                    col_district=Lead.district,
+                    filters=filters,
+                )
+                q = q.where(or_(*[Lead.phone.ilike(f"%{k}") for k in remaining]))
+            else:
+                visible = dealer_not_excluded_clause(Dealer.name, Dealer.company, Dealer.zoho_contact_id)
+                q = select(Dealer.phone).where(visible)
+                q = _apply_geo_filters(
+                    q,
+                    col_state=Dealer.state,
+                    col_city=Dealer.city,
+                    col_district=None,
+                    filters=filters,
+                )
+                q = q.where(or_(*[Dealer.phone.ilike(f"%{k}") for k in remaining]))
+            for raw in (await db.execute(q)).scalars().all():
+                k = _phone_last10(raw)
+                if k in remaining:
+                    matched.add(k)
+
+        for k in matched:
+            names = out[k]
+            if name not in names:
+                names.append(name)
+
+    return out
+
+
+async def audience_names_for_phone(db: AsyncSession, phone: str | None) -> list[str]:
+    """Audience names for a single phone (last-10 match). Empty list if none."""
+    key = _phone_last10(phone)
+    if not key:
+        return []
+    return (await audience_names_for_phones(db, [phone or ""])).get(key, [])
 
 
 def parse_audience_uid_token(raw: Any) -> int | None:

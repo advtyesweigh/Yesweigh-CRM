@@ -393,7 +393,7 @@ async def _conv_out_with_instance(
     if dealer:
         sales_map = await dealer_lifetime_sales_map(db, [dealer])
         dealer_sales_total = sales_map.get(dealer.id)
-    return _conv_out(
+    out = _conv_out(
         conv,
         account=inst.display_name if inst else "",
         agent=agent,
@@ -403,6 +403,13 @@ async def _conv_out_with_instance(
         last_inbound_at=last_in,
         crm_contact_kind=crm_contact_kind,
     )
+    try:
+        from app.audiences import audience_names_for_phone
+
+        out["audience_names"] = await audience_names_for_phone(db, conv.customer_phone)
+    except Exception:  # noqa: BLE001
+        out["audience_names"] = []
+    return out
 
 
 async def _find_dealer_by_phone(db: AsyncSession, phone: str) -> Dealer | None:
@@ -787,6 +794,8 @@ async def inbox_accounts(
                 "id": r.public_id,
                 "pk": r.id,
                 "display_name": r.display_name,
+                "employee_code": getattr(r, "employee_code", "") or "",
+                "employee_name": getattr(r, "employee_name", "") or "",
                 "connection_status": r.connection_status,
                 "connected_phone_number": r.connected_phone_number,
                 "purpose": r.purpose,

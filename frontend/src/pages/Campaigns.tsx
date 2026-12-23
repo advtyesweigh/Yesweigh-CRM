@@ -3,11 +3,26 @@ import { flushSync } from "react-dom";
 import { useSearchParams } from "react-router-dom";
 import { api, formatApiError, mediaAssetUrl } from "../api/client";
 import { LEAD_LANGUAGE_MARKETS, leadLanguageFilterDisplayName } from "../data/leadLanguageMarkets";
+import Audience from "./Audience";
 
-type TabId = "media" | "campaign";
+type TabId = "media" | "campaign" | "audience" | "instance";
 type MediaKind = "video" | "image" | "document";
 
 const MEDIA_PAGE_SIZE = 12;
+
+function instanceStatusClass(status: string) {
+  const v = (status || "").toLowerCase();
+  if (v.includes("connected") && !v.includes("dis")) return "ok";
+  if (v.includes("qr") || v.includes("connecting")) return "warn";
+  return "bad";
+}
+
+function instanceSortKey(status: string) {
+  const v = (status || "").toLowerCase();
+  if (v.includes("connected") && !v.includes("dis")) return 0;
+  if (v.includes("qr") || v.includes("connecting")) return 1;
+  return 2;
+}
 
 type CampaignRunItem = {
   id: number;
@@ -17,6 +32,7 @@ type CampaignRunItem = {
   batch_id: string;
   tool_name: string;
   agent_name: string;
+  instance_name?: string;
   media_name: string;
   media_id: number | null;
   audience_name: string;
@@ -47,10 +63,14 @@ type SendInstance = {
   connected_phone: string;
   connection_status: string;
   label: string;
+  audience_names?: string[];
 };
 
 function parseCampaignsTab(raw: string | null): TabId {
-  return raw === "campaign" ? "campaign" : "media";
+  if (raw === "campaign") return "campaign";
+  if (raw === "audience") return "audience";
+  if (raw === "instance") return "instance";
+  return "media";
 }
 
 function MediaPager({
@@ -180,8 +200,53 @@ type MediaUsageCampaign = {
   skipped_count: number;
   from_agent: string;
   from_number: string;
+  from_phone?: string;
   from_instance_public_id: string;
 };
+
+type AgentContact = { name: string; phone: string };
+
+/** Resolve Name + WhatsApp phone from media-usage campaign row. */
+function agentContactFromUsage(c: MediaUsageCampaign): AgentContact {
+  const agent = (c.from_agent || "").trim();
+  const phoneDirect = (c.from_phone || "").trim();
+  const raw = (c.from_number || "").trim();
+  if (phoneDirect) {
+    return { name: agent || raw.split(" · ")[0]?.trim() || "—", phone: phoneDirect };
+  }
+  if (raw.includes(" · ")) {
+    const [left, ...rest] = raw.split(" · ");
+    const right = rest.join(" · ").trim();
+    return { name: agent || left.trim() || "—", phone: right };
+  }
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length >= 10 && /^\+?\d[\d\s-]*$/.test(raw)) {
+    return { name: agent || "—", phone: raw };
+  }
+  return { name: agent || raw || "—", phone: "" };
+}
+
+function IconYesMark({ size = 16 }: { size?: number }) {
+  return (
+    <svg
+      className="camp-yes-mark-svg"
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      aria-hidden
+    >
+      <circle cx="12" cy="12" r="11" fill="#16a34a" />
+      <path
+        d="M7.2 12.4l3.1 3.1 6.5-7"
+        fill="none"
+        stroke="#fff"
+        strokeWidth="2.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
 
 type MediaUsage = {
   media_id: number;
@@ -370,6 +435,15 @@ function IconPlus({ size = 16 }: { size?: number }) {
     </svg>
   );
 }
+function IconInstances({ size = 16 }: { size?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
+      <rect x="5" y="2" width="14" height="20" rx="2" />
+      <path d="M12 18h.01" />
+    </svg>
+  );
+}
+
 function IconImage({ size = 16 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden>
@@ -451,6 +525,7 @@ export default function Campaigns() {
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageErr, setUsageErr] = useState("");
   const [usage, setUsage] = useState<MediaUsage | null>(null);
+  const [agentContact, setAgentContact] = useState<AgentContact | null>(null);
 
   const [editOpen, setEditOpen] = useState(false);
   const [editItem, setEditItem] = useState<MediaItem | null>(null);
@@ -464,6 +539,9 @@ export default function Campaigns() {
   const [sendInstances, setSendInstances] = useState<SendInstance[]>([]);
   const [sendInstancesLoading, setSendInstancesLoading] = useState(false);
   const [resumeInstanceId, setResumeInstanceId] = useState("");
+  const [instanceRows, setInstanceRows] = useState<SendInstance[]>([]);
+  const [instanceLoading, setInstanceLoading] = useState(false);
+  const [instanceErr, setInstanceErr] = useState("");
   const [resumeErr, setResumeErr] = useState("");
   const [resumeSaving, setResumeSaving] = useState(false);
 
@@ -494,6 +572,27 @@ export default function Campaigns() {
       setRuns([]);
     } finally {
       setRunsLoading(false);
+    }
+  }, []);
+
+  const loadInstances = useCallback(async () => {
+    setInstanceLoading(true);
+    setInstanceErr("");
+    try {
+      const items = await api<SendInstance[]>("/api/campaigns/instances");
+      const sorted = [...(items || [])].sort((a, b) => {
+        const byStatus = instanceSortKey(a.connection_status) - instanceSortKey(b.connection_status);
+        if (byStatus !== 0) return byStatus;
+        const an = (a.display_name || a.employee_name || a.label || "").toLowerCase();
+        const bn = (b.display_name || b.employee_name || b.label || "").toLowerCase();
+        return an.localeCompare(bn);
+      });
+      setInstanceRows(sorted);
+    } catch (e) {
+      setInstanceErr(e instanceof Error ? e.message : "Failed to load WhatsApp instances");
+      setInstanceRows([]);
+    } finally {
+      setInstanceLoading(false);
     }
   }, []);
 
@@ -611,7 +710,7 @@ export default function Campaigns() {
       );
       if (
         !window.confirm(
-          `Restart campaign #${publicId ?? run.id} on ${run.agent_name || "same agent"}?\n\n` +
+          `Restart campaign #${publicId ?? run.id} on ${run.instance_name || run.agent_name || "same instance"}?\n\n` +
             `Keeps ${run.success_count} successful sends (no re-blast). ` +
             `Retries ~${remaining} remaining/failed recipients after WhatsApp reconnect.`
         )
@@ -651,7 +750,7 @@ export default function Campaigns() {
       });
       const publicId = runPublicId(resumeRun);
       showToast(
-        `Campaign #${publicId ?? resumeRun.id} resumed on ${updated.agent_name || "new instance"}`
+        `Campaign #${publicId ?? resumeRun.id} resumed on ${updated.instance_name || updated.agent_name || "new instance"}`
       );
       closeResumeModal();
       await loadRuns();
@@ -670,6 +769,11 @@ export default function Campaigns() {
     if (tab !== "campaign") return;
     void loadRuns();
   }, [tab, loadRuns]);
+
+  useEffect(() => {
+    if (tab !== "instance") return;
+    void loadInstances();
+  }, [tab, loadInstances]);
 
   // Refresh Campaign Report while any run is in progress so Success/Failed/Skipped tick up.
   useEffect(() => {
@@ -763,6 +867,17 @@ export default function Campaigns() {
     setUsageOpen(false);
     setUsageErr("");
     setUsage(null);
+    setAgentContact(null);
+  }
+
+  function openAgentContact(c: MediaUsageCampaign, e: MouseEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    setAgentContact(agentContactFromUsage(c));
+  }
+
+  function closeAgentContact() {
+    setAgentContact(null);
   }
 
   function openEditMedia(item: MediaItem) {
@@ -1130,6 +1245,26 @@ export default function Campaigns() {
               <IconMegaphone size={15} />
               Campaign
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "audience"}
+              className={`ml-tab${tab === "audience" ? " is-active" : ""}`}
+              onClick={() => setTab("audience")}
+            >
+              <IconImage size={15} />
+              Audience
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "instance"}
+              className={`ml-tab${tab === "instance" ? " is-active" : ""}`}
+              onClick={() => setTab("instance")}
+            >
+              <IconInstances size={15} />
+              Instance
+            </button>
           </div>
 
           {tab === "media" && (
@@ -1320,7 +1455,7 @@ export default function Campaigns() {
                     <tr>
                       <th className="num">ID</th>
                       <th>Date</th>
-                      <th>Agent name</th>
+                      <th>Instance name</th>
                       <th>Media name</th>
                       <th>Audience name</th>
                       <th className="num">Total</th>
@@ -1414,7 +1549,7 @@ export default function Campaigns() {
                               ) : null}
                             </div>
                           </td>
-                          <td>{run.agent_name || "—"}</td>
+                          <td>{run.instance_name || run.agent_name || "—"}</td>
                           <td>{run.media_name || "—"}</td>
                           <td>{run.audience_name || "—"}</td>
                           <td className="num mono">{run.total_count}</td>
@@ -1422,6 +1557,68 @@ export default function Campaigns() {
                           <td className="num mono camp-report-fail">{run.failed_count}</td>
                           <td className="num mono">{run.skipped_count}</td>
                           <td className="num mono">{run.replied_count ?? 0}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === "audience" && <Audience embedded />}
+
+        {tab === "instance" && (
+          <div className="panel camp-instance-panel">
+            <div className="panelhead">
+              <div>
+                <h2>WhatsApp instances</h2>
+                <p>Same lines as Settings → WhatsApp · Connected first</p>
+              </div>
+              <button type="button" className="btn" onClick={() => void loadInstances()} disabled={instanceLoading}>
+                {instanceLoading ? "Loading…" : "Refresh"}
+              </button>
+            </div>
+            {instanceErr ? (
+              <div style={{ padding: 16, color: "var(--red)" }}>{instanceErr}</div>
+            ) : instanceLoading && instanceRows.length === 0 ? (
+              <div className="camp-hint" style={{ padding: 20 }}>
+                Loading instances…
+              </div>
+            ) : instanceRows.length === 0 ? (
+              <div className="camp-hint" style={{ padding: 20 }}>
+                No WhatsApp instances available.
+              </div>
+            ) : (
+              <div className="tablewrap">
+                <table className="camp-instance-table">
+                  <thead>
+                    <tr>
+                      <th className="num">Number</th>
+                      <th>Name</th>
+                      <th>WhatsApp number</th>
+                      <th>Status</th>
+                      <th>Audience name</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {instanceRows.map((row, idx) => {
+                      const name =
+                        (row.display_name || row.employee_name || row.label || "—").trim() || "—";
+                      const phone = (row.connected_phone || "").trim() || "—";
+                      const status = (row.connection_status || "Disconnected").trim() || "Disconnected";
+                      const audiences = (row.audience_names || []).filter(Boolean);
+                      const audienceLabel = audiences.length ? audiences.join(", ") : "—";
+                      return (
+                        <tr key={row.public_id || `${name}-${idx}`}>
+                          <td className="num mono">{idx + 1}</td>
+                          <td>{name}</td>
+                          <td className="mono">{phone}</td>
+                          <td>
+                            <span className={`evo-pill ${instanceStatusClass(status)}`}>{status}</span>
+                          </td>
+                          <td title={audienceLabel}>{audienceLabel}</td>
                         </tr>
                       );
                     })}
@@ -1463,7 +1660,7 @@ export default function Campaigns() {
                 on the new WhatsApp number.
               </p>
               <p className="camp-hint">
-                Current agent: {resumeRun.agent_name || "—"}
+                Current instance: {resumeRun.instance_name || resumeRun.agent_name || "—"}
                 {resumeRun.from_instance_public_id
                   ? ` · ${resumeRun.from_instance_public_id.slice(0, 8)}…`
                   : ""}
@@ -1580,7 +1777,19 @@ export default function Campaigns() {
                           </div>
                           <div>
                             <dt>From</dt>
-                            <dd>{c.from_number || c.from_agent || "—"}</dd>
+                            <dd className="camp-usage-from">
+                              <span>{c.from_number || c.from_agent || "—"}</span>
+                              <button
+                                type="button"
+                                className="camp-yes-agent-btn"
+                                title="YES · agent Name & WhatsApp"
+                                aria-label="YES · show agent Name and WhatsApp phone"
+                                onClick={(e) => openAgentContact(c, e)}
+                              >
+                                <IconYesMark size={15} />
+                                <span>YES</span>
+                              </button>
+                            </dd>
                           </div>
                         </dl>
                       </li>
@@ -1588,6 +1797,57 @@ export default function Campaigns() {
                   </ul>
                 </>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {agentContact && (
+        <div
+          className="camp-modal-backdrop camp-modal-backdrop--agent"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeAgentContact();
+          }}
+        >
+          <div
+            className="camp-modal camp-modal--agent"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="camp-agent-title"
+          >
+            <div className="camp-modal-head">
+              <h2 id="camp-agent-title" className="camp-agent-title">
+                <IconYesMark size={18} />
+                <span>YES · Agent</span>
+              </h2>
+              <button type="button" className="btn" onClick={closeAgentContact}>
+                Close
+              </button>
+            </div>
+            <div className="camp-modal-body camp-agent-body">
+              <dl className="camp-agent-meta">
+                <div>
+                  <dt>Name</dt>
+                  <dd>{agentContact.name || "—"}</dd>
+                </div>
+                <div>
+                  <dt>Phone (WhatsApp)</dt>
+                  <dd className="mono">
+                    {agentContact.phone ? (
+                      <a
+                        href={`https://wa.me/${agentContact.phone.replace(/\D/g, "")}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        {agentContact.phone}
+                      </a>
+                    ) : (
+                      "—"
+                    )}
+                  </dd>
+                </div>
+              </dl>
             </div>
           </div>
         </div>

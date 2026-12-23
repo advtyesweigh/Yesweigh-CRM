@@ -313,22 +313,6 @@ def _maybe_schedule_history_sync(inst: WhatsAppInstance, *, trigger: str, force:
         print(f"history sync schedule failed: {exc}")
 
 
-async def _active_instance_employee_ids(db: AsyncSession) -> set[int]:
-    rows = (
-        await db.execute(
-            select(WhatsAppInstanceEmployee.employee_id)
-            .join(WhatsAppInstance, WhatsAppInstance.id == WhatsAppInstanceEmployee.whatsapp_instance_id)
-            .where(
-                WhatsAppInstanceEmployee.is_active.is_(True),
-                WhatsAppInstanceEmployee.revoked_at.is_(None),
-                WhatsAppInstance.organization_id == ORG,
-                WhatsAppInstance.deleted_at.is_(None),
-            )
-        )
-    ).scalars().all()
-    return {int(eid) for eid in rows if eid}
-
-
 async def _resolve_create_employee(db: AsyncSession, employee_id: int) -> Employee:
     emp = await db.get(Employee, employee_id)
     if not emp or emp.status not in _ACTIVE_EMP_STATUSES:
@@ -338,10 +322,48 @@ async def _resolve_create_employee(db: AsyncSession, employee_id: int) -> Employ
         raise HTTPException(400, "Employee has no ADMS enrollment code")
     if is_excluded_employee_code(code) or is_whatsapp_excluded_employee_code(code):
         raise HTTPException(400, "This employee is not eligible for a WhatsApp instance")
-    linked = await _active_instance_employee_ids(db)
-    if emp.id in linked:
-        raise HTTPException(400, f"{emp.name} already has a WhatsApp instance")
     return emp
+
+
+def _next_instance_display_name(base: str, *, employee_has_instances: bool, taken_names: set[str]) -> str:
+    """Auto-name a new line: "Name" for the first, then "Name 2", "Name 3", …"""
+    base = (base or "").strip()
+    taken = {n.strip().lower() for n in taken_names if n}
+    if not employee_has_instances and base.lower() not in taken:
+        return base
+    n = 2
+    while f"{base} {n}".lower() in taken:
+        n += 1
+    return f"{base} {n}"
+
+
+async def _employee_instance_counts(db: AsyncSession) -> dict[int, int]:
+    rows = (
+        await db.execute(
+            select(WhatsAppInstanceEmployee.employee_id, func.count(func.distinct(WhatsAppInstance.id)))
+            .join(WhatsAppInstance, WhatsAppInstance.id == WhatsAppInstanceEmployee.whatsapp_instance_id)
+            .where(
+                WhatsAppInstanceEmployee.is_active.is_(True),
+                WhatsAppInstanceEmployee.revoked_at.is_(None),
+                WhatsAppInstance.organization_id == ORG,
+                WhatsAppInstance.deleted_at.is_(None),
+            )
+            .group_by(WhatsAppInstanceEmployee.employee_id)
+        )
+    ).all()
+    return {int(eid): int(cnt) for eid, cnt in rows if eid}
+
+
+async def _taken_instance_display_names(db: AsyncSession) -> set[str]:
+    rows = (
+        await db.execute(
+            select(WhatsAppInstance.display_name).where(
+                WhatsAppInstance.organization_id == ORG,
+                WhatsAppInstance.deleted_at.is_(None),
+            )
+        )
+    ).scalars().all()
+    return {str(n) for n in rows if n}
 
 
 @router.get("/api/settings/evolution", response_model=EvolutionConfigOut)
@@ -456,9 +478,10 @@ async def list_instances(db: Db, user: CurrentUser):
 
 @router.get("/api/whatsapp/instances/eligible-employees")
 async def list_eligible_employees(db: Db, user: CurrentUser):
-    """Active ADMS staff eligible for a personal WhatsApp instance."""
+    """Active ADMS staff eligible for a WhatsApp instance. Staff may own several lines."""
     _require_admin(user)
-    linked_ids = await _active_instance_employee_ids(db)
+    counts = await _employee_instance_counts(db)
+    taken_names = await _taken_instance_display_names(db)
     rows = (
         await db.execute(
             select(Employee).where(Employee.status.in_(tuple(_ACTIVE_EMP_STATUSES)))
@@ -472,7 +495,8 @@ async def list_eligible_employees(db: Db, user: CurrentUser):
             continue
         if is_excluded_employee_code(code) or is_whatsapp_excluded_employee_code(code):
             continue
-        already = emp.id in linked_ids
+        instance_count = counts.get(emp.id, 0)
+        already = instance_count > 0
         items.append(
             {
                 "employee_id": emp.id,
@@ -483,13 +507,19 @@ async def list_eligible_employees(db: Db, user: CurrentUser):
                 "branch": emp.branch or "",
                 "photo_url": emp.photo_url or "",
                 "already_linked": already,
-                "selectable": not already,
+                "selectable": True,
+                "instance_count": instance_count,
+                "next_display_name": _next_instance_display_name(
+                    emp.name.strip(),
+                    employee_has_instances=already,
+                    taken_names=taken_names,
+                ),
             }
         )
 
     items.sort(
         key=lambda r: (
-            0 if r["selectable"] else 1,
+            1 if r["already_linked"] else 0,
             staff_display_rank(r["employee_code"]),
             (r["name"] or "").lower(),
         )
@@ -505,7 +535,12 @@ async def create_instance(body: InstanceCreateIn, db: Db, user: CurrentUser):
 
     primary = await _resolve_create_employee(db, body.primary_employee_id)
     emp_code = _enrollment_code(primary)
-    display_name = (body.display_name or "").strip() or primary.name.strip()
+    counts = await _employee_instance_counts(db)
+    display_name = (body.display_name or "").strip() or _next_instance_display_name(
+        primary.name.strip(),
+        employee_has_instances=counts.get(primary.id, 0) > 0,
+        taken_names=await _taken_instance_display_names(db),
+    )
     if len(display_name) < 2:
         raise HTTPException(400, "Employee name is required")
 

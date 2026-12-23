@@ -144,7 +144,7 @@ Rules:
   - **Puducherry / Pondicherry:** statewide jobs are strictly **state=Puducherry** (UT). Do not blend
     other states. Mahe is a Puducherry district; exclude it from the displayed list when asked.
   - Do NOT say you lack Google / Places access when these tools are available. Do NOT invent phone numbers.
-- CRITICAL — Custom Audiences (CRM left-menu **Audience** `/assets`):
+- CRITICAL — Custom Audiences (CRM **Campaigns → Audience** tab `/campaigns?tab=audience`):
   - Named saved filters over Dealers or Leads — e.g. "Dealer Kerala" = dealers where state=Kerala;
     "Leads Kerala" = leads where state=Kerala. Counts are live (query at read time), not snapshots.
   - Each audience has a public 2-digit **Audience ID / uid** (11–99). Prefer this number when
@@ -169,11 +169,19 @@ Rules:
   1. **Media UID** = Campaigns Media 4-digit (1000–9999), e.g. **1000 = GATC RAM** → uid=1000.
   2. **Audience ID** = Custom Audience 2-digit (11–99), e.g. **11 = Dealer Kerala**,
      **12 = Leads Kerala** → audience_uid=11. Never confuse with media UID.
-  3. **Agent name** = WhatsApp FROM (e.g. Visakh) → from_agent_name / from_instance_public_id.
+  3. **Agent name** = WhatsApp FROM (e.g. Visakh / Vishak / Vizag) → from_agent_name /
+     from_instance_public_id. Typos OK: vishak=Visakh.
   4. **total_hours** = paced window **24 / 36 / 48** (or other 12–48). If user says "slow/human"
      without hours → total_hours=24. Backend paces with random human-like gaps over that window
      (background worker — you must NOT wait or sleep; tool returns scheduled=true immediately).
      NEVER dump large audiences with fixed 10s delay — WhatsApp block risk.
+  5. **Daily / per-day message limit** (e.g. "per day message limit 200", "200 number") →
+     pass max_recipients=200 (cap this run) with total_hours=24. Do NOT call query_business_data.
+  Canonical (typos OK): "run a campaign audinece 11, media 1053 from vishak number,
+  per day messge limit in 24 hours 200 number" →
+  send_whatsapp_media_batch(uid=1053, audience_uid=11, from_agent_name=Visakh,
+  total_hours=24, max_recipients=200) after confirm — NEVER Madhya Pradesh / CRM dealer dump
+  (the word "campaign" is NOT state MP).
   → send_whatsapp_media_batch(uid, audience_uid, from_agent_name, total_hours, confirm_send=true)
     after confirming "FROM | TO: N (audience) | MEDIA (uid) | WINDOW: Nh". Never auto-send.
   After the user confirms: call the media batch tool immediately. When it returns paced/scheduled,
@@ -233,6 +241,10 @@ Rules:
   you MUST call send_whatsapp_media_batch with those params + confirm_send=true.
   NEVER call send_whatsapp_text / send_whatsapp_text_batch instead. Prior container-strike text
   sends are unrelated — do not treat text anti-dupe skips as completing a video/media campaign.
+  If an older Dealer Finder / Places "reply yes" is still in the thread, IGNORE it — bare confirm
+  belongs to the newest MEDIA plan. Never answer "Dealer Finder Completed" for that confirm.
+  "not madhyapradesh" / no / cancel after a Places prompt cancels Places only (no statewide scan).
+  "audience 11" / "11 = kerala dealers" = Custom Audience uid, never a Places Kerala scan.
 - CRITICAL — Anti-duplicate: Text tools skip same/near-same **text** (~24h; strike notices fuzzy).
   Media tools skip the **same campaign media / UID** already sent to that phone (any agent /
   WhatsApp line; all-time by default — not per-sender).
@@ -292,23 +304,93 @@ def _inr(amount: Any) -> str:
     return f"₹{s}"
 
 
+def _negated_state_spans(text: str) -> list[tuple[int, int]]:
+    """Character spans of state names the user explicitly negated (not X / cancel X)."""
+    s = (text or "").lower()
+    if not s:
+        return []
+    spans: list[tuple[int, int]] = []
+    for m in re.finditer(
+        r"\b(?:not|no|cancel|skip|stop|ignore|without|dont|don't|do\s+not)\b"
+        r"[\s:=_-]{0,12}"
+        r"([a-z][a-z\s.&'-]{1,40})",
+        s,
+    ):
+        spans.append((m.start(1), m.end(1)))
+    return spans
+
+
+def _span_overlaps_negation(start: int, end: int, neg_spans: list[tuple[int, int]]) -> bool:
+    for ns, ne in neg_spans:
+        if start < ne and end > ns:
+            return True
+    return False
+
+
 def _extract_state_label_from_text(text: str) -> str:
-    """Best-effort Indian state label from free text (command or session history)."""
+    """Best-effort Indian state label from free text (command or session history).
+
+    Never resolves a state the user negated (e.g. 'not madhyapradesh' → '').
+    Short tokens (mp/up) require word boundaries so 'campaign' ≠ Madhya Pradesh.
+    """
     from app.ai.tools import _STATE_MATCH_ALIASES, _resolve_state_query
 
     s = (text or "").strip().lower()
     if not s:
         return ""
+    neg_spans = _negated_state_spans(s)
     compact = re.sub(r"[^a-z0-9]", "", s)
-    for key, vals in _STATE_MATCH_ALIASES.items():
+    # Prefer longer keys first so "uttarpradesh" wins over "up", etc.
+    keys_sorted = sorted(_STATE_MATCH_ALIASES.keys(), key=len, reverse=True)
+    for key in keys_sorted:
+        vals = _STATE_MATCH_ALIASES[key]
+        # Short tokens (mp, up, goa, MP, UP) must be whole words — never substrings.
+        # Otherwise "campaign" contains "mp" → Madhya Pradesh; "group" contains "up".
+        if len(key) <= 3:
+            km = re.search(rf"\b{re.escape(key)}\b", s)
+            key_hit = bool(
+                km and not _span_overlaps_negation(km.start(), km.end(), neg_spans)
+            )
+        else:
+            key_hit = key in compact or compact.endswith(key)
+            # Compact/spaced negation: "not madhyapradesh" OR "not Madhya Pradesh".
+            # Compact membership alone is not enough — "notmadhyapradesh" contains
+            # "madhyapradesh" and must not resolve to the state.
+            if key_hit:
+                label_compact = vals[0].lower().replace(" ", "")
+                label_spaced = re.escape(vals[0].lower()).replace(r"\ ", r"\s*")
+                if re.search(
+                    rf"\b(?:not|no|cancel|skip|stop|ignore|without|dont|don't|do\s+not)"
+                    rf"[\s:=_-]{{0,12}}(?:{re.escape(key)}|{re.escape(label_compact)}|{label_spaced})",
+                    s,
+                ) or re.search(
+                    rf"(?:not|no|cancel|skip|stop|ignore|without|dont|donot)"
+                    rf"(?:{re.escape(key)}|{re.escape(label_compact)})",
+                    compact,
+                ):
+                    key_hit = False
+        if key_hit:
+            return vals[0]
         for alias in vals:
-            if alias.lower() in s or key in compact or compact.endswith(key):
-                return vals[0]
+            al = (alias or "").strip().lower()
+            if not al:
+                continue
+            if len(al) <= 3 or (" " not in al and len(al) <= 4 and al.isalpha()):
+                # MP, UP, Goa, Delhi-ish short labels → word boundary only.
+                am = re.search(rf"\b{re.escape(al)}\b", s)
+                if am and not _span_overlaps_negation(am.start(), am.end(), neg_spans):
+                    return vals[0]
+            else:
+                idx = s.find(al)
+                while idx >= 0:
+                    if not _span_overlaps_negation(idx, idx + len(al), neg_spans):
+                        return vals[0]
+                    idx = s.find(al, idx + 1)
     m = re.search(
         r"\bstate\s*[=:]\s*([a-z][a-z\s.&'-]{1,40}?)(?:\s*(?:dealers?|leads?|from|google)\b|$)",
         s,
     )
-    if m:
+    if m and not _span_overlaps_negation(m.start(1), m.end(1), neg_spans):
         label, _ = _resolve_state_query(m.group(1).strip())
         if label:
             return label
@@ -316,23 +398,179 @@ def _extract_state_label_from_text(text: str) -> str:
         r"\b(?:in|of|for)\s+([a-z][a-z\s]{2,40}?)(?:\s+(?:dealers?|leads?)\b|$)",
         s,
     )
-    if m:
+    if m and not _span_overlaps_negation(m.start(1), m.end(1), neg_spans):
         label, _ = _resolve_state_query(m.group(1))
         if label:
             return label
     return ""
 
 
+def _parse_media_campaign_command(command: str) -> dict[str, Any] | None:
+    """Parse 'run campaign audience 11, media 1053 from Visakh, 24 hours' (typos OK).
+
+    Returns uid + audience_uid (+ optional agent/hours/max_recipients) when clearly a
+    paced media campaign ask — never a CRM dealer-list dump.
+    """
+    s = (command or "").strip()
+    if not s:
+        return None
+    sl = s.lower()
+    # Typo-tolerant audience token: audience / audinece / audiance / aud.
+    aud_m = re.search(
+        r"\b(?:audience|audinece|audiance|audince|audien(?:ce)?|aud)\b[^0-9]{0,16}\b([1-9]\d)\b",
+        sl,
+    ) or re.search(
+        r"\b(?:audience|audinece|audiance|audince|aud)\s*[:=]?\s*([1-9]\d)\b",
+        sl,
+    )
+    media_m = re.search(
+        r"\b(?:media|uid|video)\b[^0-9]{0,16}\b(1\d{3}|[2-9]\d{3})\b",
+        sl,
+    ) or re.search(
+        r"\b(1\d{3}|[2-9]\d{3})\b[^a-z0-9]{0,24}\b(?:media|uid|video|audience|audinece|agent)\b",
+        sl,
+    )
+    if not aud_m or not media_m:
+        return None
+    # Require campaign/send/run cue OR agent/hours so sales chat noise doesn't match.
+    has_campaign_cue = bool(
+        re.search(r"\b(?:campaign|send|run|blast|pace|paced)\b", sl)
+        or re.search(r"\b(?:from|via|agent|sender)\b\s+[a-z]", sl)
+        or re.search(r"\b(?:1[2-9]|[2-4]\d|48)\s*(?:h|hr|hrs|hour|hours)\b", sl)
+    )
+    if not has_campaign_cue:
+        return None
+    agent = ""
+    agent_m = re.search(
+        r"\b(?:from|via|agent|sender)\b\s+([a-z][a-z .'-]{1,40}?)(?:\s+(?:number|whatsapp|wa|phone|line)\b|,|$)",
+        sl,
+    )
+    if agent_m:
+        agent = agent_m.group(1).strip(" .,-")[:40]
+        # Drop trailing filler words accidentally captured.
+        agent = re.sub(r"\b(?:number|whatsapp|wa|phone|line)\b", "", agent).strip(" .,-")
+    # Common spellings → CRM Evolution display names.
+    _AGENT_ALIASES = {
+        "vishak": "Visakh",
+        "vishakh": "Visakh",
+        "visak": "Visakh",
+        "visakhapatnam": "Visakh",
+        "vizag": "Visakh",
+        "biju": "Biju",
+        "shibin": "Shibin",
+    }
+    if agent:
+        agent = _AGENT_ALIASES.get(agent.lower().replace(" ", ""), agent)
+        # Title-case single token leftovers (visakh → Visakh) when already close.
+        if agent.lower() in {"visakh", "biju", "shibin"}:
+            agent = agent[:1].upper() + agent[1:].lower()
+    hours = 24
+    hours_m = re.search(r"\b(1[2-9]|[2-4]\d|48)\s*(?:h|hr|hrs|hour|hours)\b", sl)
+    if hours_m:
+        hours = int(hours_m.group(1))
+    max_recipients = None
+    # "200 number/messages" or "per day 200" → cap recipients. Never treat "24 hours" as a cap.
+    for pat in (
+        r"\b([1-9]\d{2,3})\s*(?:number|msg|msgs|messages?|messge|messege)\b",
+        r"(?:per\s*day|daily)\D{0,40}\b([1-9]\d{2,3})\b(?!\s*(?:h|hr|hrs|hour|hours)\b)",
+        r"\b(?:max|limit)\s+(?:recipients?|numbers?|phones?)\s*[:=]?\s*([1-9]\d{1,3})\b",
+    ):
+        m_cap = re.search(pat, sl)
+        if not m_cap:
+            continue
+        try:
+            n_cap = int(m_cap.group(1))
+        except (TypeError, ValueError):
+            continue
+        if 1 <= n_cap <= 1500 and n_cap not in {12, 24, 36, 48}:
+            max_recipients = n_cap
+            break
+    out: dict[str, Any] = {
+        "uid": int(media_m.group(1)),
+        "audience_uid": int(aud_m.group(1)),
+        "total_hours": hours,
+        "from_agent_name": agent or "Visakh",
+    }
+    if max_recipients:
+        out["max_recipients"] = max_recipients
+    return out
+
+
 def _mentions_google_discovery(text: str) -> bool:
-    """True when the user asked for Google / Places external discovery (not CRM dump)."""
+    """True when the user asked for Google / Places external discovery (not CRM dump).
+
+    Ignores negations like 'Not Google Places' on CRM dealer cards, and bare
+    'places' that only appear inside prior assistant Dealer Finder prompts.
+    """
     s = (text or "").strip().lower()
     if not s:
         return False
+    # CRM dealer-card copy and user corrections: "Not Google Places", "not from google".
+    if re.search(r"\bnot\s+(?:from\s+)?(?:the\s+)?google(?:\s+places?)?\b", s):
+        return False
+    if re.search(r"\b(?:existing\s+crm|crm\s+contacts?)\b.{0,40}\bnot\s+google", s):
+        return False
     return bool(
         re.search(r"\bgoogle\b", s)
-        or re.search(r"\bplaces?\b", s)
+        or re.search(r"\bgoogle\s+places?\b", s)
         or re.search(r"\bfrom\s+maps\b", s)
+        # Bare "places" alone is too sticky (assistant confirm prompts pollute history).
+        or (
+            re.search(r"\bplaces?\b", s)
+            and re.search(r"\b(?:from|via|using|search|scan|find|lookup)\b", s)
+            and not re.search(r"\bnot\s+(?:google\s+)?places?\b", s)
+        )
     )
+
+
+def _is_dealer_finder_reject(command: str | None) -> bool:
+    """User cancelled / rejected a pending Dealer Finder / Places confirm."""
+    s = (command or "").strip().lower()
+    if not s:
+        return False
+    if _is_user_confirm(s):
+        return False
+    if re.search(
+        r"^\s*(no|nope|cancel|stop|abort|never\s*mind|nvm|don'?t|do\s+not|"
+        r"not\s+now|skip)\s*[.!]?\s*$",
+        s,
+    ):
+        return True
+    if re.search(
+        r"\b(?:not|no|cancel|skip|stop|ignore|without)\b[\s:=_-]{0,12}"
+        r"(?:madhya(?:\s*pradesh)?|mp|keralam?|tamil\s*nadu|tn|goa|delhi|"
+        r"uttar(?:\s*pradesh)?|up|dealer\s*finder|places?|google|scan|that)\b",
+        s,
+    ):
+        return True
+    if re.search(r"\bnot\s+madhya", s) or re.search(r"\bmadhya\s*pradesh\b.{0,12}\bno\b", s):
+        return True
+    return False
+
+
+def _audience_uid_from_clarify(command: str) -> int | None:
+    """Parse 'audience 11', '11 = kerala dealers', 'aud 11 is Dealer Kerala' → uid."""
+    s = (command or "").strip().lower()
+    if not s:
+        return None
+    # Full media campaign commands are handled separately.
+    if _parse_media_campaign_command(command):
+        return None
+    m = re.search(
+        r"\b(?:audience|audinece|audiance|audince|audien(?:ce)?|aud)\b"
+        r"[^0-9]{0,16}\b([1-9]\d)\b",
+        s,
+    )
+    if m:
+        return int(m.group(1))
+    # "11 = kerala dealers" / "11 is Dealer Kerala" / "11 means kerala"
+    m = re.search(
+        r"^\s*([1-9]\d)\s*(?:=|is|means|→|->|:)\s*.{0,60}\b(?:dealer|lead|audience|kerala|tamil|goa)\b",
+        s,
+    )
+    if m:
+        return int(m.group(1))
+    return None
 
 
 def _dealer_finder_user_blocked(command: str, *, context: str = "") -> bool:
@@ -475,14 +713,52 @@ _AUDIENCE_BLOCK_DEALER_TOOLS = frozenset(
 )
 
 
+def _assistant_is_media_campaign_confirm_prompt(content: str) -> bool:
+    """True when assistant asked to confirm a paced WhatsApp media campaign plan."""
+    cl = (content or "").lower()
+    if "media" not in cl and "uid" not in cl:
+        return False
+    if "campaign plan" in cl and any(
+        k in cl for k in ("confirm", "window", "paced", "audience", "audinece")
+    ):
+        return True
+    if not any(
+        k in cl
+        for k in (
+            "confirm",
+            "window",
+            "paced",
+            "reply **confirm**",
+            "reply confirm",
+            "please confirm",
+        )
+    ):
+        return False
+    has_uid = bool(re.search(r"(?:media|uid)\s*(?:uid)?[^0-9]{0,12}\d{4}\b", cl)) or bool(
+        re.search(r"\buid\s*[:=]?\s*\d{4}\b", cl)
+    )
+    has_aud = bool(
+        re.search(
+            r"(?:audience|audinece|audiance|audince)\s*(?:id|#)?[^0-9]{0,8}\d{2}\b",
+            cl,
+        )
+    )
+    return bool(has_uid and (has_aud or "window" in cl or "paced" in cl))
+
+
 def _latest_assistant_confirm_kind(history: list[dict[str, Any]]) -> str | None:
-    """Most recent assistant confirm prompt in thread — audience vs dealer_finder."""
+    """Most recent assistant confirm prompt — media wins over Places/import/audience."""
     for msg in reversed(history[-16:] or []):
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
         content = str(msg.get("content") or "")
+        # Media campaign plan must beat sticky Dealer Finder / import prompts.
+        if _assistant_is_media_campaign_confirm_prompt(content):
+            return "media"
         if _assistant_is_audience_create_prompt(content):
             return "audience"
+        if _assistant_is_import_confirm_prompt(content):
+            return "import"
         cl = content.lower()
         if ("dealer finder" in cl or "google places" in cl) and any(
             k in cl
@@ -494,8 +770,6 @@ def _latest_assistant_confirm_kind(history: list[dict[str, Any]]) -> str | None:
                 "please confirm if you want me to start",
             )
         ):
-            if _assistant_is_import_confirm_prompt(content):
-                continue
             return "dealer_finder"
     return None
 
@@ -601,38 +875,36 @@ def _google_statewide_dealer_finder_args(
     """Detect statewide Google dealer discovery → start_dealer_finder (never CRM dump).
 
     Canonical: 'weighing scale dealers list Tamilnadu from google'
+
+    Google intent MUST appear on the current user command (or a prior *user* turn
+    that clearly asked for google). Never inherit 'Google Places' from an assistant
+    confirm prompt — that caused sticky Madhya Pradesh / Kerala Places re-asks.
     """
     if _dealer_finder_user_blocked(command, context=context):
+        return None
+    if _is_dealer_finder_reject(command):
+        return None
+    if _parse_media_campaign_command(command) or _audience_uid_from_clarify(command):
         return None
     s = (command or "").strip().lower()
     ctx = (context or "").strip().lower()
     if not s and not ctx:
         return None
+    # Dealers cue: prefer the current command. Context-only "dealers" is too sticky
+    # after a CRM dealers card or Places confirm sat in history.
     wants_dealers = bool(
         re.search(r"\bdealers?\b", s)
         or re.search(r"weighing\s+scales?", s)
         or re.search(r"\bdealer\s+finder\b", s)
-        or re.search(r"\bdealers?\b", ctx)
-        or re.search(r"weighing\s+scales?", ctx)
     )
     if not wants_dealers:
         return None
-    has_google = _mentions_google_discovery(s) or (
-        bool(ctx) and _mentions_google_discovery(ctx) and wants_dealers
-    )
+    # Require google/maps on THIS command — not polluted assistant history.
+    has_google = _mentions_google_discovery(s)
     if not has_google:
         return None
-    # Explicit CRM-only phrasing with google is rare; still prefer Places when google is named.
-    # Leads-from-google import phrasing is separate; statewide dealer list still → finder.
-    combined = f"{s}\n{context}".strip() if context else s
-    state_label = (
-        _extract_state_label_from_text(s)
-        or _extract_state_label_from_text(context)
-        or (
-            _extract_state_label_from_text(combined)
-            if _mentions_google_discovery(combined) and wants_dealers
-            else ""
-        )
+    state_label = _extract_state_label_from_text(s) or _extract_state_label_from_text(
+        context
     )
     if not state_label:
         return None
@@ -644,8 +916,21 @@ def _dealer_contact_list_args(command: str, *, context: str = "") -> dict[str, A
     s = (command or "").strip().lower()
     if not s:
         return None
+    if _is_dealer_finder_reject(command):
+        return None
     # NEVER force CRM dealer dump when user asked for Google / Places discovery.
-    if _mentions_google_discovery(s) or _google_statewide_dealer_finder_args(s, context=context):
+    if _mentions_google_discovery(s) or _google_statewide_dealer_finder_args(
+        command, context=context
+    ):
+        return None
+    # NEVER force dealer dump over a paced media / audience campaign command
+    # (e.g. "run a campaign … from Visakh number" — bare "number" is NOT a contact-list ask).
+    if _parse_media_campaign_command(command) or _audience_uid_from_clarify(command) or re.search(
+        r"\b(?:campaign|media|uid)\b.{0,48}\b(?:audien|audience|audinece)\w*\b"
+        r"|\b(?:audien|audience|audinece)\w*\b.{0,48}\b(?:media|uid|campaign)\b"
+        r"|\brun\s+a?\s*campaign\b",
+        s,
+    ):
         return None
     # Never force dealers when the user asked for CRM Leads (or corrected away from dealers).
     mentions_leads = bool(re.search(r"\bleads?\b", s))
@@ -653,9 +938,14 @@ def _dealer_contact_list_args(command: str, *, context: str = "") -> dict[str, A
     if mentions_leads or not_dealers:
         return None
     wants_contacts = bool(
-        re.search(r"\b(whatsapp|wa\s*number|phone|mobile|contact|number)\b", s)
-        or re.search(r"\b(dealer|dealers)\b.*\b(list|numbers?)\b", s)
+        re.search(r"\b(whatsapp|wa\s*numbers?|phone\s*numbers?|mobile|contact)\b", s)
+        or re.search(r"\b(dealer|dealers)\b.*\b(list|numbers?|phones?|whatsapp)\b", s)
         or re.search(r"\blist\b.*\b(dealer|dealers)\b", s)
+        # Bare "number" alone is too noisy (Visakh number / 200 number) — require dealers.
+        or (
+            re.search(r"\bnumbers?\b", s)
+            and re.search(r"\bdealers?\b", s)
+        )
     )
     if not wants_contacts:
         return None
@@ -1091,6 +1381,9 @@ def _extract_pending_dealer_finder_import(
             continue
         content = str(msg.get("content") or "")
         cl = content.lower()
+        # Newer media campaign plan than import → bare confirm is for media, not import.
+        if _assistant_is_media_campaign_confirm_prompt(content):
+            return None
         public_m = re.search(
             r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b",
             content,
@@ -1221,6 +1514,9 @@ def _extract_pending_dealer_finder(
             continue
         content = str(msg.get("content") or "")
         cl = content.lower()
+        # Newer media campaign plan supersedes older sticky Places "reply yes to start".
+        if _assistant_is_media_campaign_confirm_prompt(content):
+            return None
         # Import confirm must NOT be treated as start-confirm (caused Goa re-scan).
         if _assistant_is_import_confirm_prompt(content):
             continue
@@ -1262,13 +1558,24 @@ def _extract_pending_media_campaign(
             continue
         if not any(
             k in cl
-            for k in ("confirm", "campaign", "window", "paced", "audience", "please confirm")
+            for k in (
+                "confirm",
+                "campaign",
+                "window",
+                "paced",
+                "audience",
+                "audinece",
+                "please confirm",
+            )
         ):
             continue
         uid_m = re.search(
             r"(?:media|uid)\s*(?:uid)?[^0-9]{0,12}(\d{4})\b", cl
         ) or re.search(r"\buid\s*[:=]?\s*(\d{4})\b", cl)
-        aud_m = re.search(r"audience\s*(?:id|#)?[^0-9]{0,8}(\d{2})\b", cl)
+        aud_m = re.search(
+            r"(?:audience|audinece|audiance|audince)\s*(?:id|#)?[^0-9]{0,8}(\d{2})\b",
+            cl,
+        )
         hours_m = re.search(
             r"(?:window|paced(?:\s+over)?)\s*[*:=\s]*\*?\s*(\d{1,2})\s*h?", cl
         ) or re.search(r"\b(\d{1,2})\s*hours?\b", cl)
@@ -1287,12 +1594,23 @@ def _extract_pending_media_campaign(
             hours = 24
         if hours > 48:
             hours = 48
-        return {
+        cap_m = re.search(r"capped\s+at\s+(\d{1,4})", cl) or re.search(
+            r"\(cap(?:ped)?\s+(\d{1,4})\)", cl
+        )
+        out: dict[str, Any] = {
             "uid": int(uid_m.group(1)),
             "audience_uid": int(aud_m.group(1)) if aud_m else None,
             "total_hours": hours,
             "from_agent_name": agent,
         }
+        if cap_m:
+            try:
+                cap_n = int(cap_m.group(1))
+                if 1 <= cap_n <= 400:
+                    out["max_recipients"] = cap_n
+            except (TypeError, ValueError):
+                pass
+        return out
     return None
 
 
@@ -1311,6 +1629,61 @@ def _paced_media_started_reply(result: dict[str, Any]) -> str:
         f"Campaign **started** and is **running** — paced over {hours}h for {n} recipients "
         f"from {agent} ({media}). Track progress in **Campaigns → Report**{run_bit}. "
         "Not finished yet; the background worker sends with human-like gaps."
+    )
+
+
+def _media_campaign_confirm_reply(
+    outcome: dict[str, Any], *, parsed: dict[str, Any] | None = None
+) -> str:
+    """User-facing confirm card for a paced media campaign (before send)."""
+    result = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
+    preview = result.get("preview") if isinstance(result.get("preview"), dict) else {}
+    uid = (
+        preview.get("uid")
+        or result.get("uid")
+        or (parsed or {}).get("uid")
+        or "?"
+    )
+    aud = (
+        preview.get("audience_uid")
+        or result.get("audience_uid")
+        or (parsed or {}).get("audience_uid")
+    )
+    filter_meta = preview.get("filter_meta") or result.get("filter_meta") or {}
+    aud_name = ""
+    if isinstance(filter_meta, dict):
+        aud = aud or filter_meta.get("audience_uid")
+        aud_name = str(filter_meta.get("audience_name") or "").strip()
+    hours = (
+        preview.get("total_hours")
+        or result.get("total_hours")
+        or (parsed or {}).get("total_hours")
+        or 24
+    )
+    agent = (
+        preview.get("from_employee_name")
+        or preview.get("from_display_name")
+        or result.get("from_employee_name")
+        or result.get("from_display_name")
+        or (parsed or {}).get("from_agent_name")
+        or "agent"
+    )
+    media = preview.get("media_title") or result.get("media_title") or f"UID {uid}"
+    n = preview.get("recipient_count") or result.get("recipient_count") or "?"
+    cap = (parsed or {}).get("max_recipients")
+    cap_bit = f" (capped at {cap})" if cap else ""
+    aud_bit = f"Audience {aud}" + (f" ({aud_name})" if aud_name else "") if aud else "audience"
+    return "\n".join(
+        [
+            "Here's the campaign plan:",
+            "",
+            f"- **FROM:** {agent}",
+            f"- **TO:** {n} recipients in {aud_bit}{cap_bit}",
+            f"- **MEDIA:** UID {uid} ({media})",
+            f"- **WINDOW:** Paced over **{hours} hours** (background worker)",
+            "",
+            "Reply **confirm** to start this campaign (nothing sent yet).",
+        ]
     )
 
 
@@ -2275,31 +2648,66 @@ async def _execute_run(
         # Prefer import confirm over start confirm (bare "yes" after import prompt).
         pending_dealer_finder = None
         confirm_kind = _latest_assistant_confirm_kind(history)
-        if dealer_finder_blocked:
+        dealer_finder_reject = _is_dealer_finder_reject(command)
+        audience_clarify_uid = _audience_uid_from_clarify(command)
+        # Reject / cancel / "not madhyapradesh" clears sticky Places confirm — never re-ask.
+        # Media campaign confirm also clears sticky Places (never re-route confirm → Places).
+        if (
+            dealer_finder_reject
+            or audience_clarify_uid
+            or _parse_media_campaign_command(command)
+            or confirm_kind == "media"
+        ):
+            dealer_finder_blocked = True
+        if dealer_finder_blocked or dealer_finder_reject or confirm_kind == "media":
             pending_dealer_finder = None
+            # Media plan is the active confirm — never sticky-import Places leftovers.
+            if confirm_kind == "media":
+                pending_import = None
+                df_import_route = False
         elif (
             not pending_import
             and _is_user_confirm(command)
             and not audience_create_intent
-            and confirm_kind != "audience"
+            and confirm_kind not in {"audience", "media"}
         ):
             pending_dealer_finder = _extract_pending_dealer_finder(history)
         pending_audience_create = None
         if audience_create_intent or (
-            _is_user_confirm(command) and not pending_dealer_finder
+            _is_user_confirm(command) and not pending_dealer_finder and confirm_kind != "media"
         ):
             pending_audience_create = _extract_pending_audience_create(history)
         dealer_filter_intent = None
-        if not pending_import and not pending_dealer_finder and not dealer_finder_blocked:
+        if (
+            not pending_import
+            and not pending_dealer_finder
+            and not dealer_finder_blocked
+            and not dealer_finder_reject
+        ):
             dealer_filter_intent = _dealer_finder_filter_intent(command)
         force_dealer_finder_import = bool(
             df_import_route or (pending_import and pending_import.get("confirm"))
         )
-        pending_media = (
-            None
-            if (force_dealer_finder_import or pending_dealer_finder)
-            else (_extract_pending_media_campaign(history) if _is_user_confirm(command) else None)
-        )
+        # Media campaign confirm always wins over Places import/start sticky state.
+        if _is_user_confirm(command) and confirm_kind == "media":
+            pending_media = _extract_pending_media_campaign(history)
+            force_dealer_finder_import = False
+            pending_import = None
+            pending_dealer_finder = None
+        else:
+            pending_media = (
+                None
+                if (
+                    force_dealer_finder_import
+                    or pending_dealer_finder
+                    or dealer_finder_reject
+                )
+                else (
+                    _extract_pending_media_campaign(history)
+                    if _is_user_confirm(command)
+                    else None
+                )
+            )
         if df_import_route or pending_import:
             pid = pending_import.get("public_id") or ""
             phone_only = bool(pending_import.get("with_phone_only"))
@@ -2333,7 +2741,7 @@ async def _execute_run(
         if dealer_finder_blocked or audience_create_intent or pending_audience_create:
             user_content = (
                 user_content
-                + "\n\n[System note for tools: User wants a Custom Audience (CRM /assets) — "
+                + "\n\n[System note for tools: User wants a Custom Audience (CRM Campaigns → Audience) — "
                 "NOT Google Dealer Finder. Call create_audience / preview_audience / list_audiences. "
                 "NEVER start_dealer_finder, find_new_dealers, or search_google_businesses for this turn. "
                 "source=leads when they said from lead(s); filters.state for each named state "
@@ -2378,12 +2786,19 @@ async def _execute_run(
                 f"Confirm → force send_whatsapp_media_batch uid={uid} audience={aud} {hours}h",
             )
         # Short triple: "media 1000, audience 11, agent Visakh" (or uid/audience/agent synonyms).
+        # Accept common typos: audinece / audiance / audince.
         media_uid_triple = bool(
             re.search(r"\b(?:media|uid|video)\b.{0,24}\b(1\d{3}|[2-9]\d{3})\b", cmd_lower)
-            or re.search(r"\b(1\d{3}|[2-9]\d{3})\b.{0,40}\b(?:audience|agent)\b", cmd_lower)
+            or re.search(
+                r"\b(1\d{3}|[2-9]\d{3})\b.{0,40}\b(?:audience|audinece|audiance|audince|agent)\b",
+                cmd_lower,
+            )
         )
         audience_id_triple = bool(
-            re.search(r"\baudience\b.{0,16}\b([1-9]\d)\b", cmd_lower)
+            re.search(
+                r"\b(?:audience|audinece|audiance|audince|audien(?:ce)?)\b.{0,16}\b([1-9]\d)\b",
+                cmd_lower,
+            )
             or re.search(r"\b(?:aud|to)\b.{0,8}\b(1[1-9]|[2-9]\d)\b", cmd_lower)
         )
         agent_name_triple = bool(
@@ -2470,8 +2885,101 @@ async def _execute_run(
         has_images = bool(user_images)
 
         skip_model_after_force = False
+        # HARD: user rejected pending Places / Dealer Finder confirm — clear sticky loop.
+        if dealer_finder_reject and not final_text:
+            prior = _extract_pending_dealer_finder(history) or {}
+            prior_state = str(prior.get("state") or "").strip()
+            final_text = (
+                f"Cancelled Dealer Finder"
+                + (f" for **{prior_state}**" if prior_state else "")
+                + ". No Google Places scan started.\n\n"
+                "Tell me the campaign or audience you want instead "
+                "(e.g. `run campaign audience 11, media 1053 from Visakh, 24 hours`)."
+            )
+            skip_model_after_force = True
+            add_event(
+                "hint",
+                "Dealer Finder reject — cleared pending Places confirm; skipping model",
+            )
+
+        # HARD: "audience 11" / "11 = kerala dealers" → Custom Audience preview (never Places).
+        elif audience_clarify_uid and not final_text and not pending_media:
+            force_aud_uid = int(audience_clarify_uid)
+            aud_args = {"uid": force_aud_uid}
+            add_event(
+                "tool",
+                f"Force-running `preview_audience` uid={force_aud_uid}",
+                tool="preview_audience",
+                args=aud_args,
+            )
+            aud_out = await execute_tool(
+                db,
+                user,
+                run_id=run.id,
+                name="preview_audience",
+                args=aud_args,
+                session_id=session.id,
+            )
+            tool_results_for_ui.append(aud_out)
+            inner_aud = (
+                aud_out.get("result") if isinstance(aud_out.get("result"), dict) else {}
+            )
+            aud_ok = bool(aud_out.get("ok")) and inner_aud.get("ok") is not False and not (
+                isinstance(inner_aud, dict) and inner_aud.get("error")
+            )
+            if aud_ok:
+                add_event(
+                    "tool_result",
+                    "Tool `preview_audience` completed",
+                    tool="preview_audience",
+                )
+                name = (
+                    inner_aud.get("name")
+                    or inner_aud.get("audience_name")
+                    or f"Audience {force_aud_uid}"
+                )
+                count = (
+                    inner_aud.get("total")
+                    or inner_aud.get("member_count")
+                    or inner_aud.get("live_count")
+                    or inner_aud.get("count")
+                    or "?"
+                )
+                with_phone = inner_aud.get("with_phone")
+                src = inner_aud.get("source") or ""
+                phone_bit = (
+                    f" ({with_phone} with phone)"
+                    if with_phone is not None and with_phone != ""
+                    else ""
+                )
+                final_text = (
+                    f"**Audience {force_aud_uid}** = **{name}**"
+                    + (f" (source: {src})" if src else "")
+                    + f" — ~{count} recipients{phone_bit}.\n\n"
+                    "This is a Custom Audience id for WhatsApp campaigns — "
+                    "not a Google Places / Dealer Finder scan. "
+                    "Say e.g. `run campaign audience "
+                    f"{force_aud_uid}, media 1053 from Visakh, 24 hours` to send."
+                )
+            else:
+                add_event(
+                    "tool_error",
+                    f"Tool `preview_audience` failed: {aud_out.get('error')}",
+                    tool="preview_audience",
+                )
+                final_text = (
+                    f"Looking up **Audience {force_aud_uid}** (Custom Audience id) — "
+                    "not starting Kerala/Madhya Pradesh Places.\n\n"
+                    f"Error: {aud_out.get('error') or inner_aud.get('error') or 'not found'}"
+                )
+            skip_model_after_force = True
+            add_event(
+                "hint",
+                f"Audience uid {force_aud_uid} clarify — blocked Dealer Finder; skipping model",
+            )
+
         # HARD confirm binding: import eligible places → Leads (prefer over start).
-        if force_dealer_finder_import:
+        elif force_dealer_finder_import:
             pi = pending_import if isinstance(pending_import, dict) else {}
             force_imp_args: dict[str, Any] = {
                 "confirm": bool(pi.get("confirm")),
@@ -2763,6 +3271,8 @@ async def _execute_run(
                 "confirm_send": True,
                 "caption": "",
             }
+            if pending_media.get("max_recipients"):
+                force_args["max_recipients"] = int(pending_media["max_recipients"])
             add_event(
                 "tool",
                 (
@@ -2797,7 +3307,85 @@ async def _execute_run(
             paced_forced = _campaign_status_override(tool_results_for_ui)
             if paced_forced:
                 final_text = paced_forced
+                skip_model_after_force = True
                 add_event("hint", "Pending media confirm — forced paced start; skipping model tools")
+
+        # HARD first-turn binding: media+audience(+agent/hours) → confirm preview only.
+        # Do not let the model (or dealer-contact hard-route) invent a Madhya Pradesh dump
+        # because "campaign" contains "mp" / "from Visakh number" matches bare "number".
+        parsed_media_cmd = None if pending_media else _parse_media_campaign_command(command)
+        if (
+            parsed_media_cmd
+            and parsed_media_cmd.get("uid")
+            and parsed_media_cmd.get("audience_uid")
+            and not final_text
+        ):
+            preview_args: dict[str, Any] = {
+                "uid": int(parsed_media_cmd["uid"]),
+                "audience_uid": int(parsed_media_cmd["audience_uid"]),
+                "from_agent_name": str(parsed_media_cmd.get("from_agent_name") or "Visakh"),
+                "total_hours": int(parsed_media_cmd.get("total_hours") or 24),
+                "confirm_send": False,
+                "caption": "",
+            }
+            if parsed_media_cmd.get("max_recipients"):
+                preview_args["max_recipients"] = int(parsed_media_cmd["max_recipients"])
+            add_event(
+                "tool",
+                (
+                    "Force-preview `send_whatsapp_media_batch` "
+                    f"uid={preview_args['uid']} audience={preview_args['audience_uid']} "
+                    f"{preview_args['total_hours']}h"
+                ),
+                tool="send_whatsapp_media_batch",
+                args=preview_args,
+            )
+            preview_out = await execute_tool(
+                db,
+                user,
+                run_id=run.id,
+                name="send_whatsapp_media_batch",
+                args=preview_args,
+                session_id=session.id,
+            )
+            tool_results_for_ui.append(preview_out)
+            inner = (
+                preview_out.get("result")
+                if isinstance(preview_out.get("result"), dict)
+                else {}
+            )
+            if inner.get("needs_confirmation") or inner.get("preview") or preview_out.get("ok"):
+                add_event(
+                    "tool_result",
+                    "Tool `send_whatsapp_media_batch` preview ready",
+                    tool="send_whatsapp_media_batch",
+                )
+            else:
+                add_event(
+                    "tool_error",
+                    f"Tool `send_whatsapp_media_batch` preview failed: "
+                    f"{preview_out.get('error') or inner.get('error')}",
+                    tool="send_whatsapp_media_batch",
+                )
+            final_text = _media_campaign_confirm_reply(preview_out, parsed=parsed_media_cmd)
+            if inner.get("error") and not inner.get("needs_confirmation") and not inner.get("preview"):
+                final_text = (
+                    "Couldn't prepare that media campaign yet.\n\n"
+                    f"- **FROM:** {preview_args['from_agent_name']}\n"
+                    f"- **TO:** Audience {preview_args['audience_uid']}\n"
+                    f"- **MEDIA:** UID {preview_args['uid']}\n"
+                    f"- **WINDOW:** {preview_args['total_hours']}h\n\n"
+                    f"Error: {inner.get('error') or preview_out.get('error')}\n\n"
+                    "Fix the issue (or say **confirm** to retry once ready)."
+                )
+            skip_model_after_force = True
+            add_event(
+                "hint",
+                (
+                    "Media campaign command — forced confirm preview; "
+                    "skipping model / dealer-contact redirect"
+                ),
+            )
 
         async def _model_loop(*, system: str, tool_list: list[Any], label: str) -> str:
             nonlocal total_in, total_out, total_thoughts, total_tokens, factory_request
@@ -3237,9 +3825,16 @@ async def _execute_run(
         # Google + dealers + state → ALWAYS Dealer Finder (never CRM contact dump).
         # Hard redirect: strip any CRM dealer_contacts the model already produced and force
         # start_dealer_finder (confirm=false) so the user gets the Places cost confirm prompt.
+        # Never after media-campaign / audience / reject hard-routes (skip_model_after_force).
         finder_args = (
             None
-            if dealer_finder_blocked
+            if (
+                dealer_finder_blocked
+                or dealer_finder_reject
+                or skip_model_after_force
+                or _parse_media_campaign_command(command)
+                or audience_clarify_uid
+            )
             else _google_statewide_dealer_finder_args(command, context=session_context)
         )
         if dealer_finder_blocked:
@@ -3365,10 +3960,18 @@ async def _execute_run(
                 break
 
         # Ensure full-state CRM dealer contact / WhatsApp lists hit dataset=dealers (complete card).
-        # Skipped entirely when google statewide finder intent is present.
+        # Skipped entirely when google statewide finder intent is present, or after a
+        # media-campaign / audience / reject hard-route (never Madhya Pradesh from "campaign").
         contact_args = (
             None
-            if leads_args or finder_args
+            if (
+                leads_args
+                or finder_args
+                or skip_model_after_force
+                or dealer_finder_reject
+                or audience_clarify_uid
+                or _parse_media_campaign_command(command)
+            )
             else _dealer_contact_list_args(command, context=session_context)
         )
         has_dealer_contacts = any(
@@ -3403,8 +4006,22 @@ async def _execute_run(
         # (never markdown numbered dealer dumps). Prefer the latest lead contacts card when forced.
         # Never overwrite a Google Dealer Finder confirm prompt with a CRM card blurb.
         card_blurb = _card_short_summary(tool_results_for_ui)
+        keep_media_campaign_reply = bool(
+            final_text
+            and (
+                "campaign plan" in final_text.lower()
+                or "reply **confirm**" in final_text.lower()
+                or "paced over" in final_text.lower()
+                or any(
+                    isinstance(o, dict)
+                    and str(o.get("tool") or "") == "send_whatsapp_media_batch"
+                    for o in tool_results_for_ui
+                )
+            )
+        )
         keep_campaign_status = bool(
             _campaign_status_override(tool_results_for_ui)
+            or keep_media_campaign_reply
             or (
                 pending_media
                 and final_text

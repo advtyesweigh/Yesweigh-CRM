@@ -50,6 +50,12 @@ rsync -az -e "$RSYNC_SSH" \
   "$CRM_LOCAL/deployment/" "$HOST:/opt/yesweigh-crm/deployment/"
 rsync -az -e "$RSYNC_SSH" \
   "$CRM_LOCAL/scripts/deploy_crm_ai.sh" "$HOST:/opt/yesweigh-crm/scripts/deploy_crm_ai.sh"
+rsync -az -e "$RSYNC_SSH" \
+  "$CRM_LOCAL/scripts/run_catalog_sync_cron.sh" \
+  "$CRM_LOCAL/scripts/run_zoho_sales_sync_cron.sh" \
+  "$HOST:/opt/yesweigh-crm/scripts/"
+rsync -az -e "$RSYNC_SSH" \
+  "$CRM_LOCAL/deploy/cron/" "$HOST:/opt/yesweigh-crm/deploy/cron/"
 
 ssh "${SSH_OPTS[@]}" "$HOST" 'bash -s' <<'EOF'
 set -euo pipefail

@@ -50,6 +50,8 @@ export type ConvBrief = {
   customer_type?: string;
   dealer_id?: number | null;
   dealer?: DealerBrief | null;
+  /** Custom audiences matching this contact phone (last-10). */
+  audience_names?: string[];
   onboarding_step?: string;
   onboarding_lead_id?: number | null;
   onboarding?: OnboardingBrief | null;
@@ -510,6 +512,12 @@ export default function RightPanel(props: Props) {
                         Link Dealer
                       </button>
                     )}
+                  </span>
+                  <span>Audience</span>
+                  <span title={(conv.audience_names || []).filter(Boolean).join(", ") || undefined}>
+                    {(conv.audience_names || []).filter(Boolean).length
+                      ? (conv.audience_names || []).filter(Boolean).join(", ")
+                      : "—"}
                   </span>
                 </div>
               </div>

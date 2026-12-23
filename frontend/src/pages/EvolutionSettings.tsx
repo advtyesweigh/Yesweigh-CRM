@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { api } from "../api/client";
 
 type Config = {
@@ -39,6 +39,8 @@ type EligibleEmployee = {
   photo_url: string;
   already_linked: boolean;
   selectable: boolean;
+  instance_count?: number;
+  next_display_name?: string;
 };
 
 type Stats = { total: number; connected: number; disconnected: number; unassigned: number };
@@ -48,6 +50,47 @@ function statusClass(s: string) {
   if (v.includes("connected") && !v.includes("dis")) return "ok";
   if (v.includes("qr") || v.includes("connecting")) return "warn";
   return "bad";
+}
+
+function ownerOf(i: Instance) {
+  return i.assignees.find((a) => a.is_primary_owner) || i.assignees[0] || null;
+}
+
+function ownerKey(i: Instance) {
+  const owner = ownerOf(i);
+  if (owner) return `emp:${owner.employee_id}`;
+  if (i.employee_code) return `code:${i.employee_code}`;
+  return `inst:${i.id}`;
+}
+
+function phoneOf(i: Instance) {
+  return i.connected_phone_number || i.expected_phone_number || "No number yet";
+}
+
+/** Keep every line of the same staff member together, oldest line first. */
+function groupByOwner(items: Instance[]) {
+  const groups: { key: string; name: string; employeeId: number | null; lines: Instance[] }[] = [];
+  const index = new Map<string, number>();
+  for (const i of items) {
+    const key = ownerKey(i);
+    let at = index.get(key);
+    if (at === undefined) {
+      const owner = ownerOf(i);
+      at = groups.length;
+      index.set(key, at);
+      groups.push({
+        key,
+        name: owner?.name || i.employee_name || i.display_name,
+        employeeId: owner?.employee_id ?? null,
+        lines: [],
+      });
+    }
+    groups[at].lines.push(i);
+  }
+  for (const g of groups) {
+    g.lines.sort((a, b) => (a.display_name || "").localeCompare(b.display_name || "", undefined, { numeric: true, sensitivity: "base" }));
+  }
+  return groups;
 }
 
 function initials(name: string) {
@@ -76,6 +119,8 @@ export default function EvolutionSettings() {
   const [eligible, setEligible] = useState<EligibleEmployee[]>([]);
   const [eligibleLoading, setEligibleLoading] = useState(false);
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<number | null>(null);
+  const [presetEmployeeId, setPresetEmployeeId] = useState<number | null>(null);
+  const groups = useMemo(() => groupByOwner(items), [items]);
   const [qrLoading, setQrLoading] = useState(false);
   const [qrError, setQrError] = useState("");
   const [linkMode, setLinkMode] = useState<"qr" | "phone">("qr");
@@ -117,12 +162,13 @@ export default function EvolutionSettings() {
     }
   }
 
-  async function loadEligible() {
+  async function loadEligible(preset: number | null = null) {
     setEligibleLoading(true);
     try {
       const res = await api<{ items: EligibleEmployee[] }>("/api/whatsapp/instances/eligible-employees");
       setEligible(res.items);
-      const first = res.items.find((e) => e.selectable);
+      const chosen = preset != null ? res.items.find((e) => e.employee_id === preset && e.selectable) : undefined;
+      const first = chosen || res.items.find((e) => e.selectable && !e.already_linked);
       setSelectedEmployeeId(first?.employee_id ?? null);
     } finally {
       setEligibleLoading(false);
@@ -136,8 +182,14 @@ export default function EvolutionSettings() {
 
   useEffect(() => {
     if (!modalOpen) return;
-    loadEligible().catch((e) => showToast(e instanceof Error ? e.message : "Employees load failed"));
+    loadEligible(presetEmployeeId).catch((e) => showToast(e instanceof Error ? e.message : "Employees load failed"));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [modalOpen]);
+
+  function openAddForEmployee(employeeId: number | null) {
+    setPresetEmployeeId(employeeId);
+    setModalOpen(true);
+  }
 
   async function saveConfig() {
     setSaving(true);
@@ -177,7 +229,7 @@ export default function EvolutionSettings() {
   async function createInstance(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedEmployee || !selectedEmployee.selectable) {
-      showToast(selectedEmployee?.already_linked ? "That employee already has an instance" : "Select an employee");
+      showToast("Select an employee");
       return;
     }
     setSaving(true);
@@ -360,6 +412,7 @@ export default function EvolutionSettings() {
             className="btn primary"
             onClick={() => {
               setSelectedEmployeeId(null);
+              setPresetEmployeeId(null);
               setModalOpen(true);
             }}
           >
@@ -456,9 +509,42 @@ export default function EvolutionSettings() {
                     </tr>
                   </thead>
                   <tbody>
-                    {items.map((i) => (
-                      <tr key={i.id}>
-                        <td>
+                    {groups.map((g) => {
+                      const multi = g.lines.length > 1;
+                      const connectedN = g.lines.filter((l) => statusClass(l.connection_status) === "ok").length;
+                      return (
+                      <Fragment key={g.key}>
+                      {multi ? (
+                        <tr style={{ background: "#f8fafc" }}>
+                          <td colSpan={5} style={{ paddingTop: 10, paddingBottom: 10 }}>
+                            <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                              <b>{g.name}</b>
+                              <span style={{ fontSize: 12, color: "#64748b" }}>
+                                {g.lines.length} numbers · {connectedN} connected
+                              </span>
+                              {g.lines.map((l) => (
+                                <span
+                                  key={l.id}
+                                  style={{ display: "inline-flex", alignItems: "center", gap: 6, padding: "3px 6px 3px 10px", border: "1px solid #e2e8f0", borderRadius: 999, background: "#fff", fontSize: 12 }}
+                                  title={`${l.display_name} · ${phoneOf(l)} · ${l.connection_status}`}
+                                >
+                                  <span style={{ fontWeight: 600 }}>{l.display_name}</span>
+                                  <span style={{ color: "#475569" }}>{phoneOf(l)}</span>
+                                  <span className={`evo-pill ${statusClass(l.connection_status)}`} style={{ fontSize: 11, padding: "2px 6px" }}>{l.connection_status}</span>
+                                </span>
+                              ))}
+                              {g.employeeId != null ? (
+                                <button type="button" className="btn" style={{ marginLeft: "auto" }} onClick={() => openAddForEmployee(g.employeeId)}>
+                                  + Add number
+                                </button>
+                              ) : null}
+                            </div>
+                          </td>
+                        </tr>
+                      ) : null}
+                      {g.lines.map((i) => (
+                      <tr key={i.id} style={multi ? { background: "#fcfdff" } : undefined}>
+                        <td style={multi ? { paddingLeft: 28 } : undefined}>
                           <div className="emp-person">
                             <div className="emp-avatar">{initials(i.display_name)}</div>
                             <div>
@@ -499,10 +585,23 @@ export default function EvolutionSettings() {
                             </button>
                             <button type="button" className="btn" onClick={() => act(i.id, "disconnect")}>Disconnect</button>
                             <button type="button" className="btn" onClick={() => act(i.id, "delete")}>Delete</button>
+                            {!multi && g.employeeId != null ? (
+                              <button
+                                type="button"
+                                className="btn"
+                                onClick={() => openAddForEmployee(g.employeeId)}
+                                title={`Add another WhatsApp number for ${g.name}`}
+                              >
+                                + Add number
+                              </button>
+                            ) : null}
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      ))}
+                      </Fragment>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -517,15 +616,15 @@ export default function EvolutionSettings() {
             <div className="emp-drawer-head">
               <div>
                 <h2 id="evo-add-title">Add WhatsApp Instance</h2>
-                <p>Choose an employee, then scan the QR code on their phone.</p>
+                <p>Choose an employee, then scan the QR code on the WhatsApp phone you want to add.</p>
               </div>
               <button type="button" className="iconbtn" onClick={() => setModalOpen(false)} aria-label="Close">✕</button>
             </div>
-            <form onSubmit={createInstance}>
-              <div className="emp-formbody">
+            <form onSubmit={createInstance} style={{ display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }}>
+              <div className="emp-formbody" style={{ overflowY: "auto", minHeight: 0 }}>
                 <div className="field evo-emp-field">
                   <label htmlFor="evo-emp-select">Employee *</label>
-                  <p className="evo-emp-hint">Each WhatsApp line is linked to one ADMS staff member. Linked employees stay listed but cannot be selected again.</p>
+                  <p className="evo-emp-hint">One staff member can have several WhatsApp lines, for example extra numbers for campaigns. Extra lines are named automatically.</p>
                   {eligibleLoading ? (
                     <div className="emp-empty" style={{ padding: 16 }}>Loading employees…</div>
                   ) : !eligible.length ? (
@@ -547,8 +646,9 @@ export default function EvolutionSettings() {
                       </option>
                       {eligible.map((emp) => {
                         const code = emp.employee_code ? `Code ${emp.employee_code}` : "No code";
+                        const count = emp.instance_count ?? (emp.already_linked ? 1 : 0);
                         const label = emp.already_linked
-                          ? `${emp.name} (${code}) — Already linked`
+                          ? `${emp.name} (${code}) — ${count} line${count === 1 ? "" : "s"}, add another`
                           : `${emp.name} (${code})`;
                         return (
                           <option
@@ -563,11 +663,31 @@ export default function EvolutionSettings() {
                     </select>
                   )}
                 </div>
+                {selectedEmployee ? (() => {
+                  const lines = items.filter((i) => i.assignees.some((a) => a.employee_id === selectedEmployee.employee_id));
+                  if (!lines.length) return null;
+                  return (
+                    <div className="field evo-emp-field">
+                      <label>Current numbers for {selectedEmployee.name}</label>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        {lines.map((l) => (
+                          <div key={l.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "8px 10px", border: "1px solid #e2e8f0", borderRadius: 8, fontSize: 13 }}>
+                            <span>
+                              <b>{l.display_name}</b>
+                              <span style={{ color: "#64748b" }}> · {phoneOf(l)}</span>
+                            </span>
+                            <span className={`evo-pill ${statusClass(l.connection_status)}`}>{l.connection_status}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })() : null}
               </div>
               <div className="emp-formfoot">
                 <small className="evo-emp-footnote">
                   {selectedEmployee
-                    ? `Instance will be named “${selectedEmployee.name}”.`
+                    ? `Instance will be named “${selectedEmployee.next_display_name || selectedEmployee.name}”.`
                     : "Select an available employee to continue."}
                 </small>
                 <div className="actions">

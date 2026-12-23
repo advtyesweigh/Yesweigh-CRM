@@ -14,7 +14,6 @@ import Dealers from "./pages/Dealers";
 import Products from "./pages/Products";
 import Analytics from "./pages/Analytics";
 import Campaigns from "./pages/Campaigns";
-import Audience from "./pages/Audience";
 import DealerFinder from "./pages/DealerFinder";
 import Intelligence from "./pages/Intelligence";
 import { NAV_ICONS, type NavIconId } from "./navIcons";
@@ -44,7 +43,6 @@ const NAV: { group: string; items: { to: string; label: string; icon: NavIconId 
     items: [
       { to: "/leads", label: "Leads", icon: "users" },
       { to: "/dealers", label: "Dealer", icon: "store" },
-      { to: "/assets", label: "Audience", icon: "image" },
       { to: "/products", label: "Products", icon: "package" },
       { to: "/orders", label: "Quotations", icon: "file" },
     ],
@@ -348,8 +346,8 @@ export default function App() {
       <Route path="/dealers" element={<Private><Dealers /></Private>} />
       <Route path="/products" element={<Private><Products /></Private>} />
       <Route path="/campaigns" element={<Private><Campaigns /></Private>} />
-      <Route path="/assets" element={<Private><Audience /></Private>} />
-      <Route path="/audience" element={<Navigate to="/assets" replace />} />
+      <Route path="/assets" element={<Navigate to="/campaigns?tab=audience" replace />} />
+      <Route path="/audience" element={<Navigate to="/campaigns?tab=audience" replace />} />
       <Route path="/calling" element={<Private><Calling /></Private>} />
       {[
         "/customers", "/orders", "/meta",

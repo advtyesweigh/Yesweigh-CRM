@@ -1121,7 +1121,7 @@ def _builtin_tool_specs() -> list[ToolSpec]:
         ToolSpec(
             name="list_audiences",
             description=(
-                "List Custom Audiences from the CRM left-menu **Audience** page (`/assets`). "
+                "List Custom Audiences from CRM **Campaigns → Audience** (`/campaigns?tab=audience`). "
                 "Each has a public 2-digit **Audience ID / uid** (11–99) — prefer this number "
                 "(e.g. 11 or '11'). Live examples: 11=Dealer Kerala, 12=Leads Kerala. "
                 "Use for: 'list audiences', 'audience 11', 'Dealer Kerala', or before send/edit/delete. "
@@ -4633,6 +4633,15 @@ async def _resolve_send_instance(
             return None, "No authorized instance for from_employee_code"
     elif agent_name:
         needle = re.sub(r"\s+", " ", agent_name.lower()).strip()
+        # Spelling aliases for common agent lines (vishak → visakh).
+        _agent_alias = {
+            "vishak": "visakh",
+            "vishakh": "visakh",
+            "visak": "visakh",
+            "vizag": "visakh",
+            "visakhapatnam": "visakh",
+        }
+        needle = _agent_alias.get(needle.replace(" ", ""), needle)
         rows = list((await db.execute(q)).scalars().all())
 
         def _score(i: WhatsAppInstance) -> int:
@@ -4647,6 +4656,13 @@ async def _resolve_send_instance(
                 return 90
             if any(t.startswith(needle) or needle.startswith(t) for t in tokens if len(t) >= 3):
                 return 70
+            # 1-char typo tolerance for short names (vishak↔visakh).
+            if len(needle) >= 5:
+                for t in tokens:
+                    if len(t) >= 5 and abs(len(t) - len(needle)) <= 1:
+                        diffs = sum(1 for a, b in zip(t, needle) if a != b) + abs(len(t) - len(needle))
+                        if diffs <= 1:
+                            return 65
             if needle in hay:
                 return 50
             return 0
@@ -5133,6 +5149,15 @@ async def tool_send_whatsapp_text_batch(db: AsyncSession, user: User, args: dict
     recipients, excluded = filter_recipients_excluding_blocked(
         recipients, self_keys=self_keys, staff_keys=staff_keys
     )
+    from app.ai.whatsapp_send_guards import (
+        filter_recipients_excluding_unregistered,
+        load_unregistered_whatsapp_phone_keys,
+    )
+
+    recipients, unregistered_excluded = filter_recipients_excluding_unregistered(
+        recipients, unregistered_phone_keys=await load_unregistered_whatsapp_phone_keys(db)
+    )
+    excluded.extend(unregistered_excluded)
     from_label = (inst.employee_name or inst.display_name or "agent").strip()
     to_names = [
         (r.get("customer_name") or r.get("to_phone") or "").strip() or "?"
@@ -6196,6 +6221,15 @@ async def tool_send_whatsapp_media_batch(
             recipients, spam_phone_keys=spam_keys
         )
         excluded.extend(spam_excluded)
+        from app.ai.whatsapp_send_guards import (
+            filter_recipients_excluding_unregistered,
+            load_unregistered_whatsapp_phone_keys,
+        )
+
+        recipients, unregistered_excluded = filter_recipients_excluding_unregistered(
+            recipients, unregistered_phone_keys=await load_unregistered_whatsapp_phone_keys(db)
+        )
+        excluded.extend(unregistered_excluded)
     if len(recipients) > max_recipients:
         recipients = recipients[:max_recipients]
 
@@ -7063,7 +7097,7 @@ async def tool_list_audiences(db: AsyncSession, user: User, args: dict[str, Any]
             for a in items
         ],
         "note": (
-            "Custom audiences on CRM left-menu Audience (/assets). "
+            "Custom audiences on CRM Campaigns → Audience (/campaigns?tab=audience). "
             "Prefer uid (2-digit 11–99) when referencing. "
             "source dealers = left Dealer; source leads = left Leads. Counts are live."
         ),

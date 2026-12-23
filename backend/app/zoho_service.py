@@ -1,6 +1,7 @@
 """Zoho Books OAuth + API helpers (India DC by default)."""
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -8,14 +9,22 @@ from typing import Any
 from urllib.parse import urlencode
 
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
 from app.crypto_util import decrypt_secret, encrypt_secret
 from app.dealer_exclusions import is_excluded_contact
-from app.models import Dealer, ZohoCreditNote, ZohoDealer, ZohoIntegration, ZohoSale
+from app.models import (
+    Dealer,
+    ZohoCreditNote,
+    ZohoDealer,
+    ZohoIntegration,
+    ZohoInvoiceLineItem,
+    ZohoSale,
+)
 from app.phone_util import normalize_in_mobile
+from app.product_categories import is_skipped_invoice_status, map_product_category
 from app.state_normalize import canon_state
 
 ORG = "yesweigh"
@@ -289,6 +298,166 @@ def _status_from_event(event_type: str, fallback: str = "") -> str:
     return fallback
 
 
+async def upsert_invoice_line_items(
+    db: AsyncSession,
+    inv: dict[str, Any],
+    *,
+    source: str = "api_sync",
+) -> int:
+    """Replace CRM line rows for one Zoho invoice from a detail payload.
+
+    List/webhook header payloads often omit ``line_items``; callers should pass a
+    full GET /invoices/{id} body (or any dict that already includes line_items).
+    Returns number of line rows written (0 when void/draft/cancelled or empty).
+    """
+    rid = str(inv.get("invoice_id") or inv.get("id") or "").strip()
+    if not rid:
+        return 0
+    status = str(inv.get("status") or "").strip().lower()
+    await db.execute(delete(ZohoInvoiceLineItem).where(ZohoInvoiceLineItem.zoho_invoice_id == rid))
+    if is_skipped_invoice_status(status):
+        return 0
+    lines = inv.get("line_items") or []
+    if not isinstance(lines, list):
+        lines = []
+    rows: list[ZohoInvoiceLineItem] = []
+    inv_number = str(inv.get("invoice_number") or "")[:80]
+    inv_date = str(inv.get("date") or "")[:40]
+    currency = str(inv.get("currency_code") or "INR")[:20] or "INR"
+    customer_id = str(inv.get("customer_id") or "")[:80]
+    customer_name = str(inv.get("customer_name") or "")[:200]
+    for idx, li in enumerate(lines):
+        if not isinstance(li, dict):
+            continue
+        name = str(li.get("name") or "").strip()[:300]
+        qty = _dec(li.get("quantity"))
+        total = _dec(li.get("item_total"))
+        if not name and (total is None or total == 0) and (qty is None or qty == 0):
+            continue
+        zoho_cat = str(
+            li.get("account_name") or li.get("line_item_category") or li.get("category_name") or ""
+        ).strip()[:160]
+        rows.append(
+            ZohoInvoiceLineItem(
+                zoho_invoice_id=rid,
+                invoice_number=inv_number,
+                invoice_date=inv_date,
+                invoice_status=status[:60],
+                line_index=idx,
+                item_name=name,
+                item_desc=str(li.get("description") or ""),
+                zoho_category=zoho_cat,
+                product_category=map_product_category(name, zoho_cat),
+                product_id=str(li.get("item_id") or li.get("sku") or "")[:80],
+                quantity=qty,
+                item_total=total,
+                currency_code=currency,
+                customer_id=customer_id,
+                customer_name=customer_name,
+                source=source[:40],
+            )
+        )
+    if rows:
+        db.add_all(rows)
+    await db.flush()
+    return len(rows)
+
+
+async def sync_invoice_line_items_range(
+    db: AsyncSession,
+    integ: ZohoIntegration,
+    *,
+    date_from: str,
+    date_to: str | None = None,
+    only_missing: bool = True,
+    pause_s: float = 0.12,
+    max_invoices: int = 5000,
+) -> dict[str, int]:
+    """Fetch Zoho invoice details and upsert ``zoho_invoice_line_items``.
+
+    Top SKUs / Analytics read line items — not ``zoho_sales`` headers. List sync
+    and sparse webhooks historically left this table stale; this fills the gap.
+    """
+    if not integ.zoho_org_id:
+        raise RuntimeError("Select a Zoho organization before syncing")
+    start = (date_from or "").strip()
+    end = (date_to or "").strip() or today_kolkata_iso()
+    if not start:
+        raise ValueError("date_from is required")
+    stats = {
+        "candidates": 0,
+        "fetched": 0,
+        "lines_upserted": 0,
+        "skipped_status": 0,
+        "errors": 0,
+        "date_from": start,
+        "date_to": end,
+    }
+    if only_missing:
+        q = text(
+            """
+            SELECT s.zoho_record_id
+            FROM zoho_sales s
+            WHERE s.document_type = 'invoice'
+              AND s.date >= :date_from
+              AND s.date <= :date_to
+              AND COALESCE(s.status, '') NOT ILIKE '%void%'
+              AND COALESCE(s.status, '') NOT ILIKE '%deleted%'
+              AND COALESCE(s.status, '') NOT ILIKE '%draft%'
+              AND NOT EXISTS (
+                SELECT 1 FROM zoho_invoice_line_items li
+                WHERE li.zoho_invoice_id = s.zoho_record_id
+              )
+            ORDER BY s.date ASC, s.invoice_number ASC
+            LIMIT :lim
+            """
+        )
+    else:
+        q = text(
+            """
+            SELECT s.zoho_record_id
+            FROM zoho_sales s
+            WHERE s.document_type = 'invoice'
+              AND s.date >= :date_from
+              AND s.date <= :date_to
+              AND COALESCE(s.status, '') NOT ILIKE '%void%'
+              AND COALESCE(s.status, '') NOT ILIKE '%deleted%'
+              AND COALESCE(s.status, '') NOT ILIKE '%draft%'
+            ORDER BY s.date ASC, s.invoice_number ASC
+            LIMIT :lim
+            """
+        )
+    rows = (
+        await db.execute(
+            q,
+            {"date_from": start, "date_to": end, "lim": max_invoices},
+        )
+    ).all()
+    stats["candidates"] = len(rows)
+    for i, (rid,) in enumerate(rows, start=1):
+        rid_s = str(rid or "").strip()
+        if not rid_s:
+            continue
+        try:
+            data = await books_get(db, integ, f"/books/v3/invoices/{rid_s}")
+            inv = data.get("invoice") if isinstance(data, dict) else None
+            if not isinstance(inv, dict):
+                stats["errors"] += 1
+                continue
+            n = await upsert_invoice_line_items(db, inv, source="api_sync")
+            await db.commit()
+            stats["fetched"] += 1
+            stats["lines_upserted"] += n
+            if is_skipped_invoice_status(str(inv.get("status") or "")):
+                stats["skipped_status"] += 1
+        except Exception:
+            await db.rollback()
+            stats["errors"] += 1
+        if pause_s > 0:
+            await asyncio.sleep(pause_s)
+    return stats
+
+
 async def upsert_sale(
     db: AsyncSession,
     inv: dict[str, Any],
@@ -296,6 +465,7 @@ async def upsert_sale(
     *,
     event_type: str = "",
     document_type: str | None = None,
+    sync_line_items: bool = False,
 ) -> ZohoSale:
     rid, inferred_type = _sale_ids(inv)
     if not rid:
@@ -341,6 +511,9 @@ async def upsert_sale(
     if not existing:
         db.add(row)
     await db.flush()
+    # Persist SKU lines when the payload already includes them (detail / enriched webhook).
+    if sync_line_items and doc_type == "invoice" and isinstance(inv.get("line_items"), list):
+        await upsert_invoice_line_items(db, inv, source=source)
     return row
 
 
@@ -756,10 +929,15 @@ async def sync_sales_range(
     date_to: str | None = None,
     per_page: int = 200,
     max_pages: int = 500,
+    include_line_items: bool = False,
+    line_items_only_missing: bool = True,
 ) -> dict[str, int]:
     """
     Import invoices + credit notes in [date_from, date_to] (YYYY-MM-DD, Asia/Kolkata dates).
     Does not import sales orders.
+
+    When ``include_line_items`` is True, also pulls invoice detail line items into
+    ``zoho_invoice_line_items`` (needed for Top SKUs / Analytics product charts).
     """
     if not integ.zoho_org_id:
         raise RuntimeError("Select a Zoho organization before syncing")
@@ -772,6 +950,10 @@ async def sync_sales_range(
         "credit_notes": 0,
         "invoice_pages": 0,
         "credit_note_pages": 0,
+        "line_item_candidates": 0,
+        "line_items_fetched": 0,
+        "lines_upserted": 0,
+        "line_item_errors": 0,
         "date_from": start,
         "date_to": end,
     }
@@ -826,6 +1008,19 @@ async def sync_sales_range(
         if not notes:
             break
 
+    if include_line_items:
+        li = await sync_invoice_line_items_range(
+            db,
+            integ,
+            date_from=start,
+            date_to=end,
+            only_missing=line_items_only_missing,
+        )
+        counts["line_item_candidates"] = li.get("candidates", 0)
+        counts["line_items_fetched"] = li.get("fetched", 0)
+        counts["lines_upserted"] = li.get("lines_upserted", 0)
+        counts["line_item_errors"] = li.get("errors", 0)
+
     return counts
 
 
@@ -838,6 +1033,8 @@ async def sync_recent(
     full_customers: bool = False,
     date_from: str | None = None,
     date_to: str | None = None,
+    include_line_items: bool = False,
+    line_items_only_missing: bool = True,
 ) -> dict[str, int]:
     """Pull invoices, credit notes, and contacts from Zoho Books."""
     if not integ.zoho_org_id:
@@ -849,6 +1046,10 @@ async def sync_recent(
         "customer_pages": 0,
         "invoice_pages": 0,
         "credit_note_pages": 0,
+        "line_item_candidates": 0,
+        "line_items_fetched": 0,
+        "lines_upserted": 0,
+        "line_item_errors": 0,
         "date_from": "",
         "date_to": "",
     }
@@ -860,11 +1061,17 @@ async def sync_recent(
             date_from=date_from,
             date_to=date_to,
             per_page=200,
+            include_line_items=include_line_items,
+            line_items_only_missing=line_items_only_missing,
         )
         counts["invoices"] = sales["invoices"]
         counts["credit_notes"] = sales["credit_notes"]
         counts["invoice_pages"] = sales["invoice_pages"]
         counts["credit_note_pages"] = sales["credit_note_pages"]
+        counts["line_item_candidates"] = sales.get("line_item_candidates", 0)
+        counts["line_items_fetched"] = sales.get("line_items_fetched", 0)
+        counts["lines_upserted"] = sales.get("lines_upserted", 0)
+        counts["line_item_errors"] = sales.get("line_item_errors", 0)
         counts["date_from"] = sales["date_from"]
         counts["date_to"] = sales["date_to"]
     else:
@@ -897,6 +1104,26 @@ async def sync_recent(
             counts["credit_note_pages"] = page
             if not (data.get("page_context") or {}).get("has_more_page"):
                 break
+
+        if include_line_items:
+            # Recent list pages have no reliable date window — fill missing lines for
+            # the last 14 IST calendar days so Top SKUs stay current.
+            end = today_kolkata_iso()
+            start_dt = datetime.fromisoformat(end) - timedelta(days=14)
+            start = start_dt.date().isoformat()
+            li = await sync_invoice_line_items_range(
+                db,
+                integ,
+                date_from=start,
+                date_to=end,
+                only_missing=line_items_only_missing,
+            )
+            counts["date_from"] = start
+            counts["date_to"] = end
+            counts["line_item_candidates"] = li.get("candidates", 0)
+            counts["line_items_fetched"] = li.get("fetched", 0)
+            counts["lines_upserted"] = li.get("lines_upserted", 0)
+            counts["line_item_errors"] = li.get("errors", 0)
 
     if full_customers:
         cust = await sync_all_customers(db, integ, per_page=200)
@@ -1503,6 +1730,7 @@ async def process_webhook_event(
     action = "noop"
 
     # Enrich sparse create/edit payloads when OAuth is connected.
+    # Invoice webhooks almost never include line_items; Top SKUs need a detail fetch.
     needs_body = record is None or (
         isinstance(record, dict)
         and not any(
@@ -1520,7 +1748,21 @@ async def process_webhook_event(
             )
         )
     )
-    if needs_body and record_id and not _is_delete_event(et) and "void" not in et and "cancel" not in et:
+    needs_invoice_lines = (
+        mod == "invoice"
+        and isinstance(record, dict)
+        and not isinstance(record.get("line_items"), list)
+        and not _is_delete_event(et)
+        and "void" not in et
+        and "cancel" not in et
+    )
+    if (
+        (needs_body or needs_invoice_lines)
+        and record_id
+        and not _is_delete_event(et)
+        and "void" not in et
+        and "cancel" not in et
+    ):
         fetched = await fetch_books_record(db, integ, mod, record_id)
         if fetched:
             record = fetched
@@ -1540,6 +1782,12 @@ async def process_webhook_event(
                 source="webhook",
                 raw=record,
             )
+            if record_id:
+                await db.execute(
+                    delete(ZohoInvoiceLineItem).where(
+                        ZohoInvoiceLineItem.zoho_invoice_id == str(record_id)
+                    )
+                )
             action = f"sale_{status_override}"
         elif record:
             await upsert_sale(
@@ -1548,6 +1796,7 @@ async def process_webhook_event(
                 source="webhook",
                 event_type=et,
                 document_type=doc_type,
+                sync_line_items=True,
             )
             action = "sale_upsert"
         elif record_id and status_override:
@@ -1558,6 +1807,12 @@ async def process_webhook_event(
                 document_type=doc_type,
                 source="webhook",
             )
+            if status_override in {"void", "cancelled", "deleted"}:
+                await db.execute(
+                    delete(ZohoInvoiceLineItem).where(
+                        ZohoInvoiceLineItem.zoho_invoice_id == str(record_id)
+                    )
+                )
             action = f"sale_{status_override}"
         else:
             action = "sale_skipped"

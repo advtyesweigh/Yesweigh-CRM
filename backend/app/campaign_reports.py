@@ -452,10 +452,10 @@ async def find_campaign_run_by_uid(db: AsyncSession, uid: int) -> CampaignRun | 
     ).scalar_one_or_none()
 
 
-def _campaign_filter_hint(run: CampaignRun) -> str:
+def _campaign_filter_hint(run: CampaignRun, instance_name: str = "") -> str:
     """Short sender · media · audience label for inbox campaign pills."""
-    agent = (run.agent_name or "").strip()
-    if agent:
+    agent = (instance_name or run.agent_name or "").strip()
+    if agent and not instance_name:
         # First token is enough in the narrow inbox select (Visakh B → Visakh).
         agent = agent.split()[0]
     media = (run.media_name or "").strip()
@@ -480,6 +480,16 @@ async def list_campaign_reply_filters(db: AsyncSession) -> list[dict[str, Any]]:
             .order_by(CampaignRun.uid.desc())
         )
     ).scalars().all()
+    pids = {(getattr(r, "from_instance_public_id", None) or "").strip() for r in rows}
+    pids.discard("")
+    inst_names: dict[str, str] = {}
+    if pids:
+        inst_rows = (
+            await db.execute(select(WhatsAppInstance).where(WhatsAppInstance.public_id.in_(pids)))
+        ).scalars().all()
+        inst_names = {
+            str(i.public_id): (i.display_name or i.employee_name or "").strip() for i in inst_rows
+        }
     out: list[dict[str, Any]] = []
     for r in rows:
         uid = int(r.uid) if r.uid is not None else None
@@ -488,7 +498,8 @@ async def list_campaign_reply_filters(db: AsyncSession) -> list[dict[str, Any]]:
         replied = int(r.replied_count or 0)
         if replied <= 0:
             continue
-        hint = _campaign_filter_hint(r)
+        instance_name = inst_names.get((getattr(r, "from_instance_public_id", None) or "").strip(), "")
+        hint = _campaign_filter_hint(r, instance_name)
         out.append(
             {
                 "uid": uid,
@@ -496,7 +507,7 @@ async def list_campaign_reply_filters(db: AsyncSession) -> list[dict[str, Any]]:
                 "replied_count": replied,
                 "media_name": (r.media_name or "")[:240],
                 "audience_name": (r.audience_name or "")[:200],
-                "agent_name": (r.agent_name or "")[:200],
+                "agent_name": (instance_name or r.agent_name or "")[:200],
                 "hint": hint,
                 "label": str(uid),
                 "status": (r.status or "completed")[:40],

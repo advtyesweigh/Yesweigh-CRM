@@ -73,7 +73,7 @@ function sourceLabel(source: string): string {
   return source === "leads" ? "Leads" : "Dealers";
 }
 
-export default function Audience() {
+export default function Audience({ embedded = false }: { embedded?: boolean }) {
   const [rows, setRows] = useState<AudienceItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -207,15 +207,17 @@ export default function Audience() {
 
   return (
     <>
-      <div className="heading">
-        <div>
-          <h1>Audience</h1>
-          <p>Custom audiences from Dealers and Leads · live counts</p>
+      {!embedded ? (
+        <div className="heading">
+          <div>
+            <h1>Audience</h1>
+            <p>Custom audiences from Dealers and Leads · live counts</p>
+          </div>
+          <button type="button" className="btn primary" onClick={openCreate}>
+            New audience
+          </button>
         </div>
-        <button type="button" className="btn primary" onClick={openCreate}>
-          New audience
-        </button>
-      </div>
+      ) : null}
 
       {error ? <p style={{ color: "#b91c1c", marginBottom: 12 }}>{error}</p> : null}
 
@@ -228,9 +230,16 @@ export default function Audience() {
               Create and edit via this page or AI Agent.
             </p>
           </div>
-          <button type="button" className="btn" onClick={() => load()} disabled={loading}>
-            {loading ? "Loading…" : "Refresh"}
-          </button>
+          <div className="aud-actions">
+            {embedded ? (
+              <button type="button" className="btn primary" onClick={openCreate}>
+                New audience
+              </button>
+            ) : null}
+            <button type="button" className="btn" onClick={() => load()} disabled={loading}>
+              {loading ? "Loading…" : "Refresh"}
+            </button>
+          </div>
         </div>
 
         {loading && rows.length === 0 ? (
